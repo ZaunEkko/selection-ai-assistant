@@ -1,6 +1,6 @@
 [package]
 name = "selection-ai-assistant"
-version = "0.3.2"
+version = "0.3.3"
 description = "Selection AI Assistant"
 authors = ["Selection AI Assistant Contributors"]
 license = "MIT"
@@ -33,6 +33,7 @@ futures-util = "0.3"
 thiserror = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 dirs = "5"
+tauri-plugin-updater = { version = "=2.12.0", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.3", features = [
@@ -57,4 +58,5 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+minisign-verify = "=0.2.5"
 tempfile = "3"
