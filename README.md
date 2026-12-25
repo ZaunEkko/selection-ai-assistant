@@ -46,6 +46,8 @@
 
 ## 安装
 
+v0.3.3 起，Windows 设置页支持检查并安装经过签名验证的新版本；v0.3.2 及以前须先手动升级一次。独立 EXE 用户仍可手动替换。更新签名用于验证下载来源和版本，与 Windows 代码签名不同。
+
 从 [GitHub Releases](https://github.com/ZaunEkko/selection-ai-assistant/releases) 下载最新 Windows 构建：
 
 | 文件 | 用途 |
@@ -54,6 +56,7 @@
 | `Selection-AI-Assistant_*_x64_en-US.msi` | 适合 Windows Installer / 统一部署环境 |
 | `Selection-AI-Assistant_*_x64.exe` | 无需安装的独立可执行文件 |
 | `SHA256SUMS.txt` | 下载文件的 SHA-256 校验值 |
+| `latest.json` 与 `.sig` | 应用内自动更新清单与签名；无需手动下载安装 |
 
 安装后打开设置页，选择 provider、填写 Base URL / 模型 / API key，并使用“加载模型”或“测试连接”确认配置。
 
