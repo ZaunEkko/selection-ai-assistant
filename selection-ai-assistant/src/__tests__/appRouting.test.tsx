@@ -715,7 +715,7 @@ describe('App routing by Tauri window label', () => {
     expect(hideReplacementPresetPanelMock).not.toHaveBeenCalled();
   });
 
-  it('saves custom translation target from the shared target preset window', async () => {
+  it.each(['button', 'enter'])('saves custom translation target from the shared target preset window via %s', async (method) => {
     currentLabel = 'replacement-preset';
 
     render(<App />);
@@ -725,8 +725,17 @@ describe('App routing by Tauri window label', () => {
     });
     fireEvent.click(await screen.findByRole('button', { name: '自定' }));
     await waitFor(() => expect(setReplacementPresetPanelExpandedMock).toHaveBeenCalledWith(true));
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: '象形文字风格' } });
-    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '象形文字风格' } });
+    expect(fireEvent.keyDown(input, { key: 'Enter', isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })).toBe(true);
+    expect(saveOutputTargetPreferencesMock).not.toHaveBeenCalled();
+    expect(input).toHaveValue('象形文字风格');
+    if (method === 'enter') {
+      fireEvent.keyDown(input, { key: 'Enter' });
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    }
 
     await waitFor(() =>
       expect(saveOutputTargetPreferencesMock).toHaveBeenCalledWith(

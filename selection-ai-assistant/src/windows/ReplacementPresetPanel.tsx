@@ -272,7 +272,8 @@ export function ReplacementPresetPanel() {
               autoFocus
               onChange={(event) => setCustomTargetDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') {
+                // Let the IME finish selecting a candidate before saving.
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                   event.preventDefault();
                   void persistTargetConfig('custom');
                 }

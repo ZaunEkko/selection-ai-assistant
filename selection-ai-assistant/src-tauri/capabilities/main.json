@@ -14,6 +14,9 @@
     "allow-list-provider-models",
     "allow-test-provider-connection",
     "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "core:event:allow-unlisten",
+    "updater:allow-check",
+    "updater:allow-download-and-install",
+    "core:resources:allow-close"
   ]
 }

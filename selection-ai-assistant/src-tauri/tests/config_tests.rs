@@ -96,6 +96,9 @@ fn each_window_has_an_exact_minimum_capability() {
                 "allow-confirm-main-window-close",
                 "allow-list-provider-models",
                 "allow-test-provider-connection",
+                "updater:allow-check",
+                "updater:allow-download-and-install",
+                "core:resources:allow-close",
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
             ]),
@@ -375,4 +378,27 @@ fn settings_schema_defaults_missing_fields_for_backward_compatibility() {
         ReplacementTargetLanguage::Auto
     );
     assert_eq!(config.translation_custom_target, "");
+}
+
+// The release endpoint is fixed and only signed upgrades are accepted.
+#[test]
+fn updater_requires_version_bound_signatures_and_disables_downgrades() {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid Tauri config");
+    let updater = &config["plugins"]["updater"];
+    assert_eq!(
+        updater["endpoints"],
+        serde_json::json!(["https://github.com/ZaunEkko/selection-ai-assistant/releases/latest/download/latest.json"])
+    );
+    assert_eq!(updater["requireSignedVersion"], true);
+    assert_eq!(updater["allowDowngrades"], false);
+    assert_eq!(config["bundle"]["createUpdaterArtifacts"], true);
+    assert!(!updater["pubkey"].as_str().unwrap_or_default().is_empty());
+    for flag in [
+        "dangerousInsecureTransportProtocol",
+        "dangerousAcceptInvalidCerts",
+        "dangerousAcceptInvalidHostnames",
+    ] {
+        assert_ne!(updater[flag], true);
+    }
 }

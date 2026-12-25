@@ -1500,3 +1500,11 @@ textarea:focus-visible,
 .screenshot-confirm-button {
   background: rgba(32, 180, 134, 0.96);
 }
+
+/* Keep release notes readable without expanding the settings window. */
+.update-release-notes {
+  white-space: pre-wrap;
+  max-height: 10rem;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}

@@ -16,6 +16,7 @@ import {
   type SettingsConfigView,
 } from '../api/tauri';
 import { ProviderForm } from '../components/ProviderForm';
+import { UpdateSettings } from '../components/UpdateSettings';
 
 type Feedback = {
   kind: 'status' | 'error';
@@ -301,6 +302,8 @@ export function Settings() {
         </section>
 
         <aside className="settings-side-panel" aria-label="当前配置概览">
+          <UpdateSettings platform={platformCapabilities?.platform} />
+
           <section className="settings-section">
             <h2>平台支持</h2>
             {platformCapabilities ? <PlatformCapabilitySummary capabilities={platformCapabilities} /> : <p>正在读取平台能力…</p>}

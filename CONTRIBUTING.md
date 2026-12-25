@@ -95,3 +95,33 @@ cargo test --locked --jobs 1
 ## License
 
 提交贡献即表示你同意按仓库的 [MIT License](LICENSE) 提供相应代码和文档。
+
+## Signed in-app updates (Windows)
+
+The Settings page checks the latest stable GitHub release only when the user clicks
+检查更新. Installation requires a separate user click. NSIS and MSI packages are
+supported; standalone EXE users may download and replace the executable manually.
+v0.3.2 and earlier must be upgraded manually once.
+
+The updater uses HTTPS, a built-in public key, and version-bound signatures;
+downgrades are disabled. The updater signature does not replace Windows Authenticode
+code signing. Keep the existing Rust 1.88 MSRV using updater 2.12.0. The CLI must
+produce version-bound signatures (2.11.5 or later). Do not relax these checks.
+
+For every stable release, first complete the normal version-preparation and main
+promotion PRs and Windows checks. In `selection-ai-assistant/`, build with
+`npm ci`, set `TAURI_SIGNING_PRIVATE_KEY` (contents or file path) and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in the invoking process, then run
+`npm run tauri:build`. Never put signing secrets in Vite variables, source code,
+logs, or release assets. Keep the private key and password securely backed up:
+losing either may prevent future in-app updates for existing installations.
+
+Run `node scripts/prepare-release.mjs <path-to-release-notes.md>` after the signed
+build. This validates both installer signatures against the app's public key
+and announced version, then produces `release-assets/v<version>/` containing
+the NSIS and MSI installers, their signatures, standalone EXE, `latest.json`
+and checksums. The release must use tag `v<version>` on the verified main commit.
+Upload the entire prepared asset set to a draft first; publish only after the
+installer, signature and asset checks pass. Do not publish an update manifest for
+a prerelease or a failed build. Existing installations will fetch the new
+manifest from the latest stable release; no separate server is needed.

@@ -8,7 +8,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
   },
-  envPrefix: ['VITE_', 'TAURI_'],
+  // Only non-secret Tauri build metadata may reach the renderer.
+  envPrefix: ['VITE_', 'TAURI_ENV_'],
   test: {
     environment: 'jsdom',
     setupFiles: './src/test/setup.ts',
