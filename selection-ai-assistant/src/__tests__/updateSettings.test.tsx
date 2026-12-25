@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { UpdateSettings } from '../components/UpdateSettings';
+import viteConfig from '../../vite.config.ts?raw';
 
 const { checkMock } = vi.hoisted(() => ({ checkMock: vi.fn() }));
 vi.mock('@tauri-apps/plugin-updater', () => ({ check: checkMock }));
@@ -83,4 +84,10 @@ describe('UpdateSettings', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('检查更新失败');
     await waitFor(() => expect(screen.getByRole('button', { name: '检查更新' })).toBeEnabled());
   });
+});
+
+it('only exposes non-secret Tauri metadata to Vite', () => {
+  const config = viteConfig;
+  expect(config).toContain("envPrefix: ['VITE_', 'TAURI_ENV_']");
+  expect(config).not.toContain("'TAURI_'");
 });
