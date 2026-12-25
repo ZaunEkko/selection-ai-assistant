@@ -300,7 +300,8 @@ export function AiPanel() {
   }
 
   function sendFollowUpOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key !== 'Enter' || event.shiftKey) return;
+    // Enter may be confirming an IME candidate, not submitting the question.
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     void sendFollowUp();
   }
