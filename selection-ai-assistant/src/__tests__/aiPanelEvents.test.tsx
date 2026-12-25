@@ -522,7 +522,7 @@ describe('AiPanel Tauri event lifecycle', () => {
     expect(screen.getByText(/补充回答/)).toBeInTheDocument();
   });
 
-  it('sends a follow-up question when Enter is pressed', async () => {
+  it('sends on Enter only after IME composition, preserving Shift+Enter', async () => {
     const requestIds = ['initial-request', 'follow-up-request'];
     vi.stubGlobal('crypto', { ...globalThis.crypto, randomUUID: () => requestIds.shift() ?? 'fallback-request' });
 
@@ -544,8 +544,15 @@ describe('AiPanel Tauri event lifecycle', () => {
       emit('ai_stream_done', { requestId: 'initial-request' });
     });
 
-    fireEvent.change(screen.getByPlaceholderText('追问'), { target: { value: '继续解释' } });
-    fireEvent.keyDown(screen.getByPlaceholderText('追问'), { key: 'Enter', code: 'Enter' });
+    const input = screen.getByPlaceholderText('追问');
+    fireEvent.change(input, { target: { value: '继续解释' } });
+    // Confirming an IME candidate must not send an AI request.
+    expect(fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', keyCode: 229 })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', shiftKey: true })).toBe(true);
+    expect(invokeMock).not.toHaveBeenCalledWith('run_ai_follow_up', expect.anything());
+    expect(input).toHaveValue('继续解释');
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('run_ai_follow_up', {
