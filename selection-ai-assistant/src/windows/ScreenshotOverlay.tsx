@@ -9,6 +9,11 @@ import {
   type Point,
   type Rect,
 } from '../api/tauri';
+import { CheckIcon, CloseIcon } from '../components/ui/icons';
+import { Select } from '../components/ui/Select';
+import { isImeKeyEvent, useEscapeKey } from '../lib/keyboard';
+import { OUTPUT_TARGET_OPTIONS, resolveTargetLanguage } from '../lib/outputTargets';
+import { useWindowEvents } from '../lib/windowEvents';
 
 type DragState = {
   start: Point;
@@ -17,29 +22,10 @@ type DragState = {
 
 type CapturePhase = 'idle' | 'dragging' | 'pending' | 'capturing';
 
-type TargetOption = {
-  value: OutputTargetPreset;
-  label: string;
-  targetLanguage?: string;
-};
-
 const MIN_CAPTURE_SIZE = 8;
 const DEFAULT_MESSAGE = '拖拽框选不可选中的文字区域';
 const CONFIRM_CONTROLS_SIZE = { width: 328, height: 82 };
 const CONFIRM_CONTROLS_GAP = 10;
-const SCREENSHOT_TARGET_OPTIONS: TargetOption[] = [
-  { value: 'auto', label: '自动' },
-  { value: 'chinese', label: '中文', targetLanguage: '中文' },
-  { value: 'english', label: '英文', targetLanguage: '英文' },
-  { value: 'japanese', label: '日文', targetLanguage: '日文' },
-  { value: 'korean', label: '韩文', targetLanguage: '韩文' },
-  { value: 'classicalChinese', label: '文言', targetLanguage: '文言文' },
-  { value: 'oracleBone', label: '甲骨', targetLanguage: '甲骨文风格近似转写' },
-  { value: 'pictograph', label: '象形', targetLanguage: '象形文字风格近似转写' },
-  { value: 'morseCode', label: '摩斯', targetLanguage: '摩斯密码' },
-  { value: 'custom', label: '自定' },
-];
-
 function pointFromMouseEvent(event: MouseEvent): Point {
   return {
     x: event.clientX,
@@ -84,11 +70,6 @@ function confirmControlsPosition(rect: Rect): Point {
   };
 }
 
-function targetLanguageForPreset(targetPreset: OutputTargetPreset, customTarget: string) {
-  if (targetPreset === 'custom') return customTarget.trim() || undefined;
-  return SCREENSHOT_TARGET_OPTIONS.find((option) => option.value === targetPreset)?.targetLanguage;
-}
-
 export function ScreenshotOverlay() {
   const [drag, setDrag] = useState<DragState | null>(null);
   const [phase, setPhaseState] = useState<CapturePhase>('idle');
@@ -122,33 +103,44 @@ export function ScreenshotOverlay() {
     dragRef.current = drag;
   }, [drag]);
 
-  useEffect(() => {
-    let active = true;
-    getRuntimePreferences()
-      .then((config) => {
-        if (!active) return;
-        setTargetPreset(config.translationTargetLanguage);
-        setCustomTarget(config.translationCustomTarget);
-      })
-      .catch((err) => setMessage(formatCommandError(err)));
-
-    return () => {
-      active = false;
-    };
+  const loadPreferences = useCallback(async () => {
+    try {
+      const config = await getRuntimePreferences();
+      setTargetPreset(config.translationTargetLanguage);
+      setCustomTarget(config.translationCustomTarget);
+    } catch (err) {
+      setMessage(formatCommandError(err));
+    }
   }, []);
+
+  useWindowEvents({
+    // 取景层会被重复使用：每次弹出都清掉上次的框选和提示，并读取最新的翻译目标。
+    screenshot_overlay_shown: () => {
+      if (phaseRef.current === 'capturing') return;
+      resetSelection();
+      void loadPreferences();
+    },
+  });
+
+  useEffect(() => {
+    void loadPreferences();
+  }, [loadPreferences]);
+
+  useEscapeKey(() => void cancelSelection());
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        resetSelection();
-        void cancelScreenshotTranslate();
-      }
+      if (event.key !== 'Enter' || event.defaultPrevented || isImeKeyEvent(event)) return;
+      // 焦点在按钮上时，回车由按钮自己处理。
+      if ((event.target as Element | null)?.closest?.('button')) return;
+      if (phaseRef.current !== 'pending') return;
+      event.preventDefault();
+      void confirmSelection();
     }
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [resetSelection]);
+  });
 
   function finishSelection() {
     const currentDrag = dragRef.current;
@@ -161,7 +153,7 @@ export function ScreenshotOverlay() {
     }
 
     setPhase('pending');
-    setMessage('确认后开始识别并翻译截图');
+    setMessage('按 Enter 确认，或重新拖拽框选');
   }
 
   async function confirmSelection() {
@@ -169,7 +161,7 @@ export function ScreenshotOverlay() {
     if (!currentDrag || phaseRef.current !== 'pending') return;
 
     const rect = rectFromDrag(currentDrag);
-    const targetLanguage = targetLanguageForPreset(targetPreset, customTarget);
+    const targetLanguage = resolveTargetLanguage(targetPreset, customTarget);
     if (targetPreset === 'custom' && !targetLanguage) {
       setMessage('请输入自定义截图翻译目标后再确认。');
       return;
@@ -192,12 +184,16 @@ export function ScreenshotOverlay() {
 
   async function cancelSelection() {
     resetSelection();
-    await cancelScreenshotTranslate();
+    try {
+      await cancelScreenshotTranslate();
+    } catch (err) {
+      setMessage(formatCommandError(err));
+    }
   }
 
   return (
     <main
-      className={`screenshot-overlay-window is-${phase}`}
+      className={`screenshot-overlay-window is-${phase}${selectionRect ? ' has-selection' : ''}`}
       onMouseDown={(event) => {
         if (phaseRef.current === 'capturing' || event.button !== 0) return;
         const point = pointFromMouseEvent(event);
@@ -239,20 +235,16 @@ export function ScreenshotOverlay() {
           onMouseUp={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
         >
-          <label className="screenshot-target-select">
+          <div className="screenshot-target-select">
             <span>翻译为</span>
-            <select
-              value={targetPreset}
+            <Select
+              tone="dark"
               aria-label="截图翻译目标"
-              onChange={(event) => setTargetPreset(event.target.value as OutputTargetPreset)}
-            >
-              {SCREENSHOT_TARGET_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              value={targetPreset}
+              options={OUTPUT_TARGET_OPTIONS}
+              onChange={setTargetPreset}
+            />
+          </div>
           {targetPreset === 'custom' ? (
             <input
               className="screenshot-custom-target"
@@ -264,10 +256,10 @@ export function ScreenshotOverlay() {
           ) : null}
           <div className="screenshot-confirm-actions">
             <button type="button" className="screenshot-cancel-button" aria-label="取消本次截图翻译" onClick={() => void cancelSelection()}>
-              ×
+              <CloseIcon />
             </button>
             <button type="button" className="screenshot-confirm-button" aria-label="确认本次截图翻译" onClick={() => void confirmSelection()}>
-              ✓
+              <CheckIcon />
             </button>
           </div>
         </div>

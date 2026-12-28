@@ -1,6 +1,7 @@
 import { listen, emit } from '@tauri-apps/api/event';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import {
+  cancelAiRequest,
   formatCommandError,
   getRuntimePreferences,
   getLatestPanelContext,
@@ -11,13 +12,14 @@ import {
   showReplacementPresetPanel,
   showTranslateResult,
   type AppBehaviorConfig,
-  type OutputTargetPreset,
   type PanelContext,
   type TargetPresetKind,
   type Point,
   type Rect,
   type UiAction,
 } from '../api/tauri';
+import { resolveTargetLanguage } from '../lib/outputTargets';
+import { useWindowEvents } from '../lib/windowEvents';
 
 type StreamDelta = { requestId: string; delta: string };
 type StreamDone = { requestId: string };
@@ -25,25 +27,13 @@ type StreamError = { requestId: string; code: string; message: string };
 type FloatingButtonPointerPosition = { x: number; y: number; width?: number; height?: number };
 type ToolbarAction = TargetPresetKind | 'more';
 
-type TargetOption = {
-  value: OutputTargetPreset;
-  targetLanguage?: string;
-};
-
-const AI_STREAM_TIMEOUT_MS = 45_000;
+/** 多久没有收到新内容就视为超时；持续输出的长译文不受影响。 */
+const AI_STREAM_IDLE_TIMEOUT_MS = 45_000;
+const TOOLBAR_NOTICE_MS = 3_000;
 const FALLBACK_TRANSLATE_RESULT_POSITION: Point = { x: 0, y: 0 };
-const OUTPUT_TARGET_OPTIONS: TargetOption[] = [
-  { value: 'auto' },
-  { value: 'chinese', targetLanguage: '中文' },
-  { value: 'english', targetLanguage: '英文' },
-  { value: 'japanese', targetLanguage: '日文' },
-  { value: 'korean', targetLanguage: '韩文' },
-  { value: 'classicalChinese', targetLanguage: '文言文' },
-  { value: 'oracleBone', targetLanguage: '甲骨文风格近似转写' },
-  { value: 'pictograph', targetLanguage: '象形文字风格近似转写' },
-  { value: 'morseCode', targetLanguage: '摩斯密码' },
-  { value: 'custom' },
-];
+
+/** 用户主动取消，不需要提示错误。 */
+class RequestCancelledError extends Error {}
 
 function isValidRect(rect: Rect): boolean {
   return rect.width > 0 && rect.height > 0;
@@ -105,12 +95,7 @@ function selectionPlacementRects(selection: PanelContext['selection']): Rect[] {
 function outputTargetLanguage(behavior: AppBehaviorConfig, kind: TargetPresetKind): string | undefined {
   const targetLanguage = kind === 'translation' ? behavior.translationTargetLanguage : behavior.replacementTargetLanguage;
   const customTarget = kind === 'translation' ? behavior.translationCustomTarget : behavior.replacementCustomTarget;
-
-  if (targetLanguage === 'custom') {
-    return customTarget.trim() || undefined;
-  }
-
-  return OUTPUT_TARGET_OPTIONS.find((option) => option.value === targetLanguage)?.targetLanguage;
+  return resolveTargetLanguage(targetLanguage, customTarget);
 }
 
 async function collectAiStream(request: {
@@ -118,8 +103,10 @@ async function collectAiStream(request: {
   action: UiAction;
   text: string;
   targetLanguage?: string;
+  signal?: AbortSignal;
   onDelta?: (delta: string) => void;
 }): Promise<string> {
+  const { signal, onDelta, ...aiRequest } = request;
   let streamedText = '';
   let finishStream: (() => void) | null = null;
   let failStream: ((error: Error) => void) | null = null;
@@ -127,17 +114,27 @@ async function collectAiStream(request: {
     finishStream = resolve;
     failStream = reject;
   });
+  // 事件可能在 invoke 返回前就触发失败；先挂上处理，避免被当成未处理的拒绝。
+  done.catch(() => undefined);
+
   let timeoutId: number | undefined;
-  const timeout = new Promise<void>((_resolve, reject) => {
+  function restartIdleTimeout() {
+    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
     timeoutId = window.setTimeout(() => {
-      reject(new Error('AI 服务商响应超时，请稍后重试。'));
-    }, AI_STREAM_TIMEOUT_MS);
-  });
+      failStream?.(new Error('AI 服务商响应超时，请稍后重试。'));
+      void cancelAiRequest(request.requestId).catch(() => undefined);
+    }, AI_STREAM_IDLE_TIMEOUT_MS);
+  }
+  function handleAbort() {
+    failStream?.(new RequestCancelledError());
+    void cancelAiRequest(request.requestId).catch(() => undefined);
+  }
 
   const unlistenDelta = await listen<StreamDelta>('ai_stream_delta', (event) => {
     if (event.payload.requestId === request.requestId) {
+      restartIdleTimeout();
       streamedText += event.payload.delta;
-      request.onDelta?.(event.payload.delta);
+      onDelta?.(event.payload.delta);
     }
   });
   const unlistenError = await listen<StreamError>('ai_stream_error', (event) => {
@@ -152,11 +149,15 @@ async function collectAiStream(request: {
   });
 
   try {
-    await runAiAction(request);
-    await Promise.race([done, timeout]);
+    if (signal?.aborted) throw new RequestCancelledError();
+    signal?.addEventListener('abort', handleAbort);
+    restartIdleTimeout();
+    await runAiAction(aiRequest);
+    await done;
     return streamedText;
   } finally {
     if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', handleAbort);
     unlistenDelta();
     unlistenError();
     unlistenDone();
@@ -166,7 +167,9 @@ async function collectAiStream(request: {
 export function MiniActionBar() {
   const [isTranslating, setIsTranslating] = useState(false);
   const [isReplacing, setIsReplacing] = useState(false);
-  const [replaceError, setReplaceError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimeoutRef = useRef<number | null>(null);
+  const activeTranslationRef = useRef<{ selectionKey: string; controller: AbortController } | null>(null);
   const [activeToolbarAction, setActiveToolbarAction] = useState<ToolbarAction | null>(null);
   const presetVisibilityTokenRef = useRef(0);
   const openPresetTimeoutRef = useRef<number | null>(null);
@@ -209,85 +212,126 @@ export function MiniActionBar() {
     );
   }
 
+  /** 操作条窗口只有一行高，提示直接盖在按钮上，放到外面会被窗口裁掉。 */
+  function showNotice(message: string) {
+    if (noticeTimeoutRef.current !== null) window.clearTimeout(noticeTimeoutRef.current);
+    setNotice(message);
+    noticeTimeoutRef.current = window.setTimeout(() => {
+      noticeTimeoutRef.current = null;
+      setNotice(null);
+    }, TOOLBAR_NOTICE_MS);
+  }
+
   async function handleReplace() {
     if (isReplacing) return;
     suppressPresetUntilPointerLeaveRef.current = true;
     setIsReplacing(true);
+    const requestId = `replace-${crypto.randomUUID()}`;
+    let selection: PanelContext['selection'] | null = null;
+    let translatedText = '';
 
     try {
       await closeReplacementPresetPanel();
       const context = await getLatestPanelContext();
       if (!context?.selection?.text) {
-        console.error('没有选区文本');
+        showNotice('选区已失效，请重新选择');
         return;
       }
 
+      selection = context.selection;
       const config = await getRuntimePreferences();
       const targetLanguage = outputTargetLanguage(config, 'replacement');
-      const translatedText = await collectAiStream({
-        requestId: `replace-${Date.now()}`,
+      const result = await collectAiStream({
+        requestId,
         action: 'translateOnly',
-        text: context.selection.text,
+        text: selection.text,
         ...(targetLanguage ? { targetLanguage } : {}),
       });
-      await replaceSelectedText(translatedText, context.selection.id);
+      translatedText = result;
+      await replaceSelectedText(translatedText, selection.id);
     } catch (err) {
       const message = formatCommandError(err);
       console.error('替换失败:', message);
-      setReplaceError(message);
-      setTimeout(() => setReplaceError(null), 3000);
+      if (!selection) {
+        showNotice(message);
+        return;
+      }
+      // 此时操作条可能已经隐藏，改用浮窗提示；已生成的译文一并给出，方便手动复制。
+      await presentTranslateResult(selection, requestId);
+      await emit('translate_result_done', { requestId, translatedText, error: `未能自动替换：${message}` });
     } finally {
       setIsReplacing(false);
     }
   }
 
-  async function handleTranslate() {
-    if (isTranslating) return;
-    suppressPresetUntilPointerLeaveRef.current = true;
-    setIsTranslating(true);
-    let anchor: Point | null = null;
-    let selectionRects: Rect[] = [];
-    let originalText = '';
+  function presentTranslateResult(selection: PanelContext['selection'], requestId: string) {
+    return showTranslateResult(
+      selectionAnchorPoint(selection),
+      selection.text,
+      '',
+      selectionPlacementRects(selection),
+      requestId,
+    );
+  }
 
+  async function handleTranslate() {
+    suppressPresetUntilPointerLeaveRef.current = true;
+    const requestId = `translate-${crypto.randomUUID()}`;
+    const controller = new AbortController();
+    let presented = false;
+
+    setIsTranslating(true);
     try {
       await closeReplacementPresetPanel();
       const context = await getLatestPanelContext();
       if (!context?.selection?.text) {
-        console.error('没有选区文本');
+        showNotice('选区已失效，请重新选择');
         return;
       }
 
-      anchor = selectionAnchorPoint(context.selection);
-      selectionRects = selectionPlacementRects(context.selection);
-      originalText = context.selection.text;
-      await showTranslateResult(anchor, originalText, '', selectionRects);
+      const { selection } = context;
+      const selectionKey = selection.id ?? selection.text;
+      // 重复点击同一选区不重来；换了选区就放弃上一条，直接翻译新的。
+      if (activeTranslationRef.current?.selectionKey === selectionKey) return;
+      activeTranslationRef.current?.controller.abort();
+      activeTranslationRef.current = { selectionKey, controller };
+
+      await presentTranslateResult(selection, requestId);
+      presented = true;
 
       const config = await getRuntimePreferences();
       const targetLanguage = outputTargetLanguage(config, 'translation');
       const translatedText = await collectAiStream({
-        requestId: `translate-${Date.now()}`,
+        requestId,
         action: 'translateOnly',
-        text: originalText,
+        text: selection.text,
         ...(targetLanguage ? { targetLanguage } : {}),
+        signal: controller.signal,
         onDelta: (delta) => {
-          void emit('translate_result_delta', { delta });
+          void emit('translate_result_delta', { requestId, delta });
         },
       });
-      await showTranslateResult(anchor, originalText, translatedText, selectionRects);
+      // 只更新内容、不重新弹窗：用户可能已经拖动或关掉了浮窗。
+      await emit('translate_result_done', { requestId, translatedText });
     } catch (err) {
+      if (err instanceof RequestCancelledError) return;
       const message = formatCommandError(err);
       console.error('翻译失败:', message);
-      if (anchor && originalText) {
-        await showTranslateResult(anchor, originalText, `翻译失败：${message}`, selectionRects);
-      }
+      if (presented) await emit('translate_result_done', { requestId, error: `翻译失败：${message}` });
+      else showNotice(message);
     } finally {
-      setIsTranslating(false);
+      if (activeTranslationRef.current?.controller === controller) activeTranslationRef.current = null;
+      if (activeTranslationRef.current === null) setIsTranslating(false);
     }
   }
 
   async function handleMore() {
     await closeReplacementPresetPanel();
-    await openPanelFromFloatingButton();
+    try {
+      await openPanelFromFloatingButton();
+    } catch (err) {
+      showNotice(formatCommandError(err));
+    }
   }
 
   function openTargetPresetPanel(kind: TargetPresetKind) {
@@ -408,58 +452,31 @@ export function MiniActionBar() {
     handleTargetPresetMouseLeave();
   }
 
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
+  useWindowEvents(
+    {
+      target_preset_panel_hidden: () => {
+        resetPresetPanelTracking();
+        setActiveToolbarAction(null);
+      },
+      // 译文浮窗被用户关掉后不必再生成。
+      translate_result_hidden: () => activeTranslationRef.current?.controller.abort(),
+      floating_button_pointer_position: ({ x, y, width, height }: FloatingButtonPointerPosition) => {
+        const cssX = width && width > 0 ? (x * window.innerWidth) / width : x;
+        const cssY = height && height > 0 ? (y * window.innerHeight) / height : y;
+        const action = toolbarActionFromPoint(cssX, cssY);
+        if (action) handleToolbarActionEnter(action);
+      },
+    },
+    (err) => console.error('监听迷你条事件失败:', formatCommandError(err)),
+  );
 
-    listen('target_preset_panel_hidden', () => {
-      if (!active) return;
-      resetPresetPanelTracking();
-      setActiveToolbarAction(null);
-    })
-      .then((nextUnlisten) => {
-        if (active) {
-          unlisten = nextUnlisten;
-        } else {
-          nextUnlisten();
-        }
-      })
-      .catch((err: unknown) => console.error('监听输出目标面板关闭失败:', formatCommandError(err)));
-
-    return () => {
-      active = false;
-      unlisten?.();
+  useEffect(
+    () => () => {
       clearPresetTimeout();
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
-
-    listen<FloatingButtonPointerPosition>('floating_button_pointer_position', (event) => {
-      if (!active) return;
-      const x = event.payload.width && event.payload.width > 0 ? (event.payload.x * window.innerWidth) / event.payload.width : event.payload.x;
-      const y = event.payload.height && event.payload.height > 0 ? (event.payload.y * window.innerHeight) / event.payload.height : event.payload.y;
-      const action = toolbarActionFromPoint(x, y);
-      if (action) {
-        handleToolbarActionEnter(action);
-      }
-    })
-      .then((nextUnlisten) => {
-        if (active) {
-          unlisten = nextUnlisten;
-        } else {
-          nextUnlisten();
-        }
-      })
-      .catch((err: unknown) => console.error('监听迷你条指针位置失败:', formatCommandError(err)));
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, []);
+      if (noticeTimeoutRef.current !== null) window.clearTimeout(noticeTimeoutRef.current);
+    },
+    [],
+  );
 
   return (
     <div className="mini-action-bar-window">
@@ -467,7 +484,6 @@ export function MiniActionBar() {
         className="mini-action-bar"
         role="toolbar"
         aria-label="文本操作"
-        style={{ position: 'relative' }}
         onMouseOver={handleToolbarPointerOver}
         onMouseMove={handleToolbarPointerOver}
         onMouseLeave={handleToolbarPointerLeave}
@@ -499,7 +515,7 @@ export function MiniActionBar() {
           onFocus={() => handleToolbarActionEnter('translation')}
           onBlur={() => handleToolbarActionLeave('translation')}
           onClick={() => void handleTranslate()}
-          disabled={isTranslating}
+          aria-busy={isTranslating}
           aria-label="翻译文本"
         >
           <span className="mini-action-label">{isTranslating ? '翻译中…' : '翻译'}</span>
@@ -520,9 +536,9 @@ export function MiniActionBar() {
         >
           <span className="mini-action-label">更多</span>
         </button>
-        {replaceError && (
-          <div className="mini-action-error" style={{ position: 'absolute', top: '100%', left: '50%', transform: 'translateX(-50%)', marginTop: '8px', padding: '6px 12px', background: 'var(--macos-red)', color: 'white', borderRadius: '6px', fontSize: '12px', whiteSpace: 'nowrap', boxShadow: 'var(--macos-shadow-md)', pointerEvents: 'none', zIndex: 10 }}>
-            {replaceError}
+        {notice && (
+          <div className="mini-action-notice" role="alert" title={notice}>
+            {notice}
           </div>
         )}
       </div>

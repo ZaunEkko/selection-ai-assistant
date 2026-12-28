@@ -31,8 +31,10 @@ const COMMANDS: &[&str] = &[
     "replace_selected_text",
     "run_ai_action",
     "run_ai_follow_up",
+    "cancel_ai_request",
     "list_provider_models",
     "test_provider_connection",
+    "window_ready",
 ];
 
 fn main() {

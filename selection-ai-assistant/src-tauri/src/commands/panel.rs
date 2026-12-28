@@ -2,6 +2,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::app_state::AppState;
 use crate::commands::access::require_webview_label;
+use crate::commands::screenshot::SCREENSHOT_REQUEST_PREFIX;
 
 use crate::floating_window::positioning::{
     place_near_anchor, place_source_left_of_panel, place_toolbar_above_anchor,
@@ -9,6 +10,7 @@ use crate::floating_window::positioning::{
     place_translate_result_near_selection, ScreenBounds, WindowSize,
 };
 use crate::types::{Point, PublicError, Rect};
+use crate::window_manager::{ensure_window, hide_window, WindowRegistry};
 
 const FLOATING_BUTTON_SIZE: WindowSize = WindowSize {
     width: 244.0,
@@ -351,19 +353,13 @@ fn show_floating_button_window(
 pub fn hide_floating_button(app: AppHandle) -> Result<(), PublicError> {
     #[cfg(debug_assertions)]
     eprintln!("[panel] hide_floating_button");
-    let floating_result = if let Some(window) = app.get_webview_window("floating-button") {
-        window
-            .hide()
-            .map_err(|err| command_error("hide_failed", err))
-    } else {
-        Ok(())
-    };
+    let floating_result = hide_window(&app, "floating-button");
     let preset_result = hide_replacement_preset_panel_for_app(app);
     floating_result?;
     preset_result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn show_replacement_preset_panel(
     webview: WebviewWindow,
     app: AppHandle,
@@ -385,12 +381,11 @@ pub fn show_replacement_preset_panel(
     #[cfg(debug_assertions)]
     eprintln!("[panel] show replacement preset: kind={kind:?}");
 
-    let window = app
-        .get_webview_window("replacement-preset")
-        .ok_or_else(|| PublicError {
-            code: "replacement_preset_missing".to_string(),
-            message: "Replacement preset window is not configured.".to_string(),
-        })?;
+    let window = ensure_window(&app, "replacement-preset")?;
+    // 创建窗口需要一点时间，期间操作条可能已经隐藏。
+    if !floating.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
 
     let preset_size = current_window_size(&window, REPLACEMENT_PRESET_COMPACT_SIZE);
     let position = position_replacement_preset_panel(&app, preset_size)?;
@@ -459,6 +454,7 @@ pub fn hide_replacement_preset_panel_for_app(app: AppHandle) -> Result<(), Publi
     #[cfg(debug_assertions)]
     eprintln!("[panel] hide_replacement_preset_panel");
     let hide_result = if let Some(window) = app.get_webview_window("replacement-preset") {
+        app.state::<WindowRegistry>().touch("replacement-preset");
         hide_replacement_preset_window(&window)
     } else {
         Ok(())
@@ -469,14 +465,9 @@ pub fn hide_replacement_preset_panel_for_app(app: AppHandle) -> Result<(), Publi
     hide_result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn show_ai_panel(app: AppHandle, position: Point) -> Result<(), PublicError> {
-    let window = app
-        .get_webview_window("ai-panel")
-        .ok_or_else(|| PublicError {
-            code: "ai_panel_missing".to_string(),
-            message: "AI panel window is not configured.".to_string(),
-        })?;
+    let window = ensure_window(&app, "ai-panel")?;
 
     let size = current_window_size(&window, AI_PANEL_FALLBACK_SIZE);
     let position = position_window_near_anchor(&app, position, size)?;
@@ -495,16 +486,12 @@ pub fn hide_ai_panel(webview: WebviewWindow, app: AppHandle) -> Result<(), Publi
     require_webview_label(&webview, &["ai-panel"])?;
     let assistant_rects = assistant_window_rects(&app);
     crate::input_monitor::notify_ai_panel_closed_by_user(assistant_rects);
-    if let Some(window) = app.get_webview_window("ai-panel") {
-        window
-            .hide()
-            .map_err(|err| command_error("hide_failed", err))?;
-    }
+    hide_window(&app, "ai-panel")?;
     hide_source_text_window_for_app(app)?;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn show_source_text_window(
     webview: WebviewWindow,
     app: AppHandle,
@@ -522,12 +509,7 @@ pub fn show_source_text_window(
     app.state::<AppState>()
         .store_latest_source_text(text.to_string());
 
-    let window = app
-        .get_webview_window("source-text")
-        .ok_or_else(|| PublicError {
-            code: "source_text_window_missing".to_string(),
-            message: "Source text window is not configured.".to_string(),
-        })?;
+    let window = ensure_window(&app, "source-text")?;
 
     let size = current_window_size(&window, SOURCE_TEXT_FALLBACK_SIZE);
     let position = position_source_text_window_left_of_panel(&app, size)?;
@@ -567,18 +549,14 @@ pub fn hide_source_text_window(webview: WebviewWindow, app: AppHandle) -> Result
 }
 
 fn hide_source_text_window_for_app(app: AppHandle) -> Result<(), PublicError> {
-    if let Some(window) = app.get_webview_window("source-text") {
-        window
-            .hide()
-            .map_err(|err| command_error("hide_failed", err))?;
-    }
+    hide_window(&app, "source-text")?;
     if let Some(panel) = app.get_webview_window("ai-panel") {
         let _ = panel.emit("source_text_window_hidden", ());
     }
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn show_translate_result(
     webview: WebviewWindow,
     app: AppHandle,
@@ -586,14 +564,14 @@ pub fn show_translate_result(
     original_text: String,
     translated_text: String,
     selection_rects: Vec<Rect>,
+    request_id: Option<String>,
 ) -> Result<(), PublicError> {
     require_webview_label(&webview, &["floating-button"])?;
-    let window = app
-        .get_webview_window("translate-result")
-        .ok_or_else(|| PublicError {
-            code: "translate_result_missing".to_string(),
-            message: "Translate result window is not configured.".to_string(),
-        })?;
+    // 新的划词翻译会接管浮窗，未完成的截图翻译不再需要。
+    app.state::<AppState>()
+        .running_requests
+        .cancel_with_prefix(SCREENSHOT_REQUEST_PREFIX);
+    let window = ensure_window(&app, "translate-result")?;
 
     let position = {
         let screen = screen_bounds_for_anchor(&app, position)?;
@@ -612,6 +590,7 @@ pub fn show_translate_result(
         .emit(
             "translate_result",
             TranslateResultPayload {
+                request_id,
                 original_text,
                 translated_text,
             },
@@ -623,10 +602,17 @@ pub fn show_translate_result(
 #[tauri::command]
 pub fn hide_translate_result(webview: WebviewWindow, app: AppHandle) -> Result<(), PublicError> {
     require_webview_label(&webview, &["translate-result"])?;
-    if let Some(window) = app.get_webview_window("translate-result") {
-        window
-            .hide()
-            .map_err(|err| command_error("hide_failed", err))?;
+    hide_translate_result_for_app(&app)
+}
+
+/// 隐藏译文浮窗，并取消还在为它生成内容的请求。
+pub(crate) fn hide_translate_result_for_app(app: &AppHandle) -> Result<(), PublicError> {
+    hide_window(app, "translate-result")?;
+    app.state::<AppState>()
+        .running_requests
+        .cancel_with_prefix(SCREENSHOT_REQUEST_PREFIX);
+    if let Some(floating) = app.get_webview_window("floating-button") {
+        let _ = floating.emit("translate_result_hidden", ());
     }
     Ok(())
 }
@@ -634,6 +620,7 @@ pub fn hide_translate_result(webview: WebviewWindow, app: AppHandle) -> Result<(
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranslateResultPayload {
+    pub request_id: Option<String>,
     pub original_text: String,
     pub translated_text: String,
 }

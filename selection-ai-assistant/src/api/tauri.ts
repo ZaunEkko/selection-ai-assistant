@@ -198,6 +198,10 @@ export function runAiFollowUp(request: {
   return invoke<{ requestId: string }>('run_ai_follow_up', { request });
 }
 
+export function cancelAiRequest(requestId: string): Promise<void> {
+  return invoke<void>('cancel_ai_request', { requestId });
+}
+
 export type SourceTextContext = {
   text: string;
 };
@@ -277,8 +281,9 @@ export function showTranslateResult(
   originalText: string,
   translatedText: string,
   selectionRects: Rect[] = [],
+  requestId?: string,
 ): Promise<void> {
-  return invoke<void>('show_translate_result', { position, originalText, translatedText, selectionRects });
+  return invoke<void>('show_translate_result', { position, originalText, translatedText, selectionRects, requestId });
 }
 
 export function showScreenshotOverlay(position: Point): Promise<void> {
@@ -297,6 +302,21 @@ export function runScreenshotTranslate(request: {
 }): Promise<{ requestId: string }> {
   return invoke<{ requestId: string }>('run_screenshot_translate', { request });
 }
+
+export type TranslateResultPayload = {
+  requestId?: string | null;
+  originalText: string;
+  translatedText: string;
+};
+
+export type TranslateResultDelta = { requestId?: string | null; delta: string };
+
+/** 流式翻译收尾：`translatedText` 是完整译文，`error` 存在时表示未能正常完成。 */
+export type TranslateResultDone = {
+  requestId?: string | null;
+  translatedText?: string | null;
+  error?: string | null;
+};
 
 export function hideTranslateResult(): Promise<void> {
   return invoke<void>('hide_translate_result');

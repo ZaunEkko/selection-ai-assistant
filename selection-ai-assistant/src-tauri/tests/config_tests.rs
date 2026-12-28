@@ -87,6 +87,7 @@ fn each_window_has_an_exact_minimum_capability() {
         (
             "main",
             BTreeSet::from([
+                "allow-window-ready",
                 "allow-get-config",
                 "allow-get-platform-capabilities",
                 "allow-save-provider-config",
@@ -106,6 +107,8 @@ fn each_window_has_an_exact_minimum_capability() {
         (
             "floating-button",
             BTreeSet::from([
+                "allow-window-ready",
+                "allow-cancel-ai-request",
                 "allow-get-runtime-preferences",
                 "allow-get-latest-panel-context",
                 "allow-run-ai-action",
@@ -122,6 +125,7 @@ fn each_window_has_an_exact_minimum_capability() {
         (
             "replacement-preset",
             BTreeSet::from([
+                "allow-window-ready",
                 "allow-get-runtime-preferences",
                 "allow-save-output-target-preferences",
                 "allow-set-replacement-preset-panel-expanded",
@@ -133,6 +137,9 @@ fn each_window_has_an_exact_minimum_capability() {
         (
             "ai-panel",
             BTreeSet::from([
+                "allow-window-ready",
+                "allow-cancel-ai-request",
+                "allow-copy-to-clipboard",
                 "allow-get-latest-panel-context",
                 "allow-run-ai-action",
                 "allow-run-ai-follow-up",
@@ -147,6 +154,7 @@ fn each_window_has_an_exact_minimum_capability() {
         (
             "source-text",
             BTreeSet::from([
+                "allow-window-ready",
                 "allow-get-latest-source-text-context",
                 "allow-hide-source-text-window",
                 "core:event:allow-listen",
@@ -157,6 +165,8 @@ fn each_window_has_an_exact_minimum_capability() {
         (
             "translate-result",
             BTreeSet::from([
+                "allow-window-ready",
+                "allow-copy-to-clipboard",
                 "allow-hide-translate-result",
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
@@ -167,6 +177,9 @@ fn each_window_has_an_exact_minimum_capability() {
         (
             "screenshot-overlay",
             BTreeSet::from([
+                "allow-window-ready",
+                "core:event:allow-listen",
+                "core:event:allow-unlisten",
                 "allow-get-runtime-preferences",
                 "allow-cancel-screenshot-translate",
                 "allow-run-screenshot-translate",

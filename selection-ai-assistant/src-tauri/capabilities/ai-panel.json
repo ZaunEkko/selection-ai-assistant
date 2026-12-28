@@ -4,6 +4,9 @@
   "description": "AI 面板的上下文、流式请求、原文窗口与拖动权限。",
   "windows": ["ai-panel"],
   "permissions": [
+    "allow-window-ready",
+    "allow-cancel-ai-request",
+    "allow-copy-to-clipboard",
     "allow-get-latest-panel-context",
     "allow-run-ai-action",
     "allow-run-ai-follow-up",

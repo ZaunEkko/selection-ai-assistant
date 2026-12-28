@@ -34,3 +34,35 @@ describe('MarkdownPreview image privacy', () => {
     expect(screen.getByRole('link', { name: '查看文档' })).toHaveAttribute('rel', 'noopener noreferrer');
   });
 });
+
+describe('MarkdownPreview blocks', () => {
+  function html(markdown: string) {
+    const { container } = render(<MarkdownPreview markdown={markdown} />);
+    return container.querySelector('.markdown-preview')?.innerHTML;
+  }
+
+  it('keeps ordered list numbering across blank lines', () => {
+    expect(html('1. 甲\n\n2. 乙')).toBe('<ol start="1"><li>甲</li><li>乙</li></ol>');
+  });
+
+  it('nests indented lists and separates ordered from unordered items', () => {
+    expect(html('1. 甲\n   - 子项\n2. 乙')).toBe('<ol start="1"><li>甲<ul><li>子项</li></ul></li><li>乙</li></ol>');
+    expect(html('- 甲\n1. 乙')).toBe('<ul><li>甲</li></ul><ol start="1"><li>乙</li></ol>');
+  });
+
+  it('renders inline code literally', () => {
+    expect(html('用 `a **b** [c](https://example.com)` 调用')).toBe(
+      '<p>用 <code>a **b** [c](https://example.com)</code> 调用</p>',
+    );
+  });
+
+  it('renders emphasis without touching snake_case or arithmetic', () => {
+    expect(html('*重点* 和 **加粗**')).toBe('<p><em>重点</em> 和 <strong>加粗</strong></p>');
+    expect(html('some_snake_case 与 2 * 3 * 4')).toBe('<p>some_snake_case 与 2 * 3 * 4</p>');
+  });
+
+  it('renders quotes and deep headings', () => {
+    expect(html('#### 小节')).toBe('<h4>小节</h4>');
+    expect(html('> 引用')).toBe('<blockquote><div class="markdown-preview"><p>引用</p></div></blockquote>');
+  });
+});

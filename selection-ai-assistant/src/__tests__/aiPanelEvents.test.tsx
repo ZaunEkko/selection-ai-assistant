@@ -23,6 +23,12 @@ vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({ startDragging: startDraggingMock }),
 }));
 
+vi.mock('../lib/windowReady', () => ({ notifyWindowReady: vi.fn() }));
+
+function commandCalls(command: string) {
+  return invokeMock.mock.calls.filter(([name]) => name === command);
+}
+
 function emit<T>(eventName: string, payload: T) {
   for (const listener of listeners.get(eventName) ?? []) {
     listener({ payload });
@@ -139,13 +145,13 @@ describe('AiPanel Tauri event lifecycle', () => {
     vi.stubGlobal('crypto', { ...globalThis.crypto, randomUUID: () => requestIds.shift() ?? 'fallback-request' });
 
     let rejectFirst!: (reason?: unknown) => void;
-    invokeMock
-      .mockReturnValueOnce(
-        new Promise((_, reject) => {
-          rejectFirst = reject;
-        }),
-      )
-      .mockReturnValueOnce(new Promise(() => undefined));
+    const firstRequest = new Promise((_, reject) => {
+      rejectFirst = reject;
+    });
+    invokeMock.mockImplementation((command: string, args?: { request?: { requestId: string } }) => {
+      if (command !== 'run_ai_action') return Promise.resolve(undefined);
+      return args?.request?.requestId === 'request-1' ? firstRequest : new Promise(() => undefined);
+    });
 
     render(<AiPanel />);
 
@@ -162,7 +168,8 @@ describe('AiPanel Tauri event lifecycle', () => {
     fireEvent.click(screen.getByRole('button', { name: '解释' }));
     fireEvent.click(screen.getByRole('button', { name: '执行当前动作' }));
 
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(commandCalls('run_ai_action')).toHaveLength(2));
+    expect(commandCalls('cancel_ai_request')).toEqual([['cancel_ai_request', { requestId: 'request-1' }]]);
 
     await act(async () => {
       rejectFirst({ code: 'first_failed', message: 'first request failed' });
@@ -325,7 +332,8 @@ describe('AiPanel Tauri event lifecycle', () => {
     fireEvent.click(screen.getByRole('button', { name: '解释' }));
     fireEvent.click(screen.getByRole('button', { name: '执行当前动作' }));
 
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(commandCalls('run_ai_action')).toHaveLength(2));
+    expect(commandCalls('cancel_ai_request')).toEqual([['cancel_ai_request', { requestId: 'request-1' }]]);
 
     await act(async () => {
       emit('ai_stream_error', {
@@ -865,5 +873,61 @@ describe('AiPanel Tauri event lifecycle', () => {
     expect(runCalls).toHaveLength(1);
     expect(screen.getByText(/第一段第二段/)).toBeInTheDocument();
     expect(screen.getByText('动作：解释')).toBeInTheDocument();
+  });
+
+  async function startGenerating() {
+    render(<AiPanel />);
+    await waitFor(() => expect(listenMock).toHaveBeenCalledWith('panel_context', expect.any(Function)));
+    await act(async () => {
+      emit('panel_context', {
+        selection: { id: 'selection-a', text: 'hello world', sourceApp: 'manual', windowTitle: 'Manual hotkey' },
+        action: 'explain',
+      });
+    });
+    fireEvent.click(screen.getByRole('button', { name: '执行当前动作' }));
+    await waitFor(() => expect(commandCalls('run_ai_action')).toHaveLength(1));
+  }
+
+  it('stops generating on demand and keeps the text received so far', async () => {
+    await startGenerating();
+    await act(async () => {
+      emit('ai_stream_delta', { requestId: 'frontend-request-1', delta: '前半段回答' });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '停止' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('cancel_ai_request', { requestId: 'frontend-request-1' }),
+    );
+    await act(async () => {
+      emit('ai_stream_delta', { requestId: 'frontend-request-1', delta: '迟到的内容' });
+    });
+    expect(screen.getByText('前半段回答')).toBeInTheDocument();
+    expect(screen.queryByText(/迟到的内容/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+  });
+
+  it('keeps long answers alive as long as new content keeps arriving', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await startGenerating();
+      for (let index = 0; index < 4; index += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(40_000);
+          emit('ai_stream_delta', { requestId: 'frontend-request-1', delta: `段${index}` });
+        });
+      }
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '停止' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes the panel with Escape', async () => {
+    render(<AiPanel />);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('hide_ai_panel'));
   });
 });
