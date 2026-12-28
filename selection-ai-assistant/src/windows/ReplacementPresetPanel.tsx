@@ -1,5 +1,4 @@
-import { listen } from '@tauri-apps/api/event';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   focusFloatingButton,
   formatCommandError,
@@ -10,12 +9,9 @@ import {
   type OutputTargetPreset,
   type TargetPresetKind,
 } from '../api/tauri';
-
-type TargetOption = {
-  value: OutputTargetPreset;
-  label: string;
-  title: string;
-};
+import { isImeKeyEvent } from '../lib/keyboard';
+import { OUTPUT_TARGET_OPTIONS, type OutputTargetOption } from '../lib/outputTargets';
+import { useWindowEvents } from '../lib/windowEvents';
 
 type TargetPresetContext = {
   kind: TargetPresetKind;
@@ -31,19 +27,6 @@ const DEFAULT_APP_BEHAVIOR: AppBehaviorConfig = {
   translationTargetLanguage: 'auto',
   translationCustomTarget: '',
 };
-
-const TARGET_OPTIONS: TargetOption[] = [
-  { value: 'auto', label: '自动', title: '中英自动互译' },
-  { value: 'chinese', label: '中文', title: '输出中文' },
-  { value: 'english', label: '英文', title: '输出英文' },
-  { value: 'japanese', label: '日文', title: '输出日文' },
-  { value: 'korean', label: '韩文', title: '输出韩文' },
-  { value: 'classicalChinese', label: '文言', title: '改写成文言文' },
-  { value: 'oracleBone', label: '甲骨', title: '甲骨文风格近似转写' },
-  { value: 'pictograph', label: '象形', title: '象形文字风格近似转写' },
-  { value: 'morseCode', label: '摩斯', title: '转换成摩斯密码' },
-  { value: 'custom', label: '自定', title: '自定义输出或转换目标' },
-];
 
 function appBehaviorFromConfig(config: AppBehaviorConfig): AppBehaviorConfig {
   return {
@@ -72,7 +55,7 @@ function targetLabel(behavior: AppBehaviorConfig, kind: TargetPresetKind): strin
     return selectedCustomTarget(behavior, kind).trim() || '自定义';
   }
 
-  return TARGET_OPTIONS.find((option) => option.value === target)?.label ?? '自动';
+  return OUTPUT_TARGET_OPTIONS.find((option) => option.value === target)?.label ?? '自动';
 }
 
 function panelCopy(kind: TargetPresetKind) {
@@ -106,53 +89,41 @@ export function ReplacementPresetPanel() {
   const currentTarget = selectedTarget(appBehavior, kind);
   const copy = panelCopy(kind);
 
+  const loadTokenRef = useRef(0);
+
+  /** 每次弹出都重新读取：面板里未保存的“自定”选择，或设置页改过的值，都不该残留。 */
+  async function reloadPreferences() {
+    const token = loadTokenRef.current + 1;
+    loadTokenRef.current = token;
+    try {
+      const config = await getRuntimePreferences();
+      if (loadTokenRef.current === token) setAppBehavior(appBehaviorFromConfig(config));
+    } catch (err) {
+      if (loadTokenRef.current === token) setError(formatCommandError(err));
+    }
+  }
+
+  useWindowEvents(
+    {
+      target_preset_context: (context: TargetPresetContext) => {
+        setKind(context.kind);
+        setIsCustomEditing(false);
+        setError(null);
+        void reloadPreferences();
+      },
+    },
+    (err) => setError(formatCommandError(err)),
+  );
+
   useEffect(() => {
-    let active = true;
-
-    getRuntimePreferences()
-      .then((config) => {
-        if (!active) return;
-        const nextBehavior = appBehaviorFromConfig(config);
-        setAppBehavior(nextBehavior);
-        setCustomTargetDraft(selectedCustomTarget(nextBehavior, kind));
-      })
-      .catch((err) => {
-        if (active) setError(formatCommandError(err));
-      });
-
+    void reloadPreferences();
     return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
-
-    listen<TargetPresetContext>('target_preset_context', (event) => {
-      if (!active) return;
-      setKind(event.payload.kind);
-      setIsCustomEditing(false);
-      setError(null);
-    })
-      .then((nextUnlisten) => {
-        if (active) {
-          unlisten = nextUnlisten;
-        } else {
-          nextUnlisten();
-        }
-      })
-      .catch((err) => setError(formatCommandError(err)));
-
-    return () => {
-      active = false;
-      unlisten?.();
+      loadTokenRef.current += 1;
     };
   }, []);
 
   useEffect(() => {
     setCustomTargetDraft(selectedCustomTarget(appBehavior, kind));
-    setIsCustomEditing(selectedTarget(appBehavior, kind) === 'custom');
   }, [
     appBehavior.replacementCustomTarget,
     appBehavior.replacementTargetLanguage,
@@ -167,8 +138,11 @@ export function ReplacementPresetPanel() {
     );
   }, [error, isCustomEditing, saving]);
 
-  async function persistTargetConfig(targetLanguage: OutputTargetPreset, customTarget = customTargetDraft) {
-    const normalizedCustomTarget = customTarget.trim();
+  async function persistTargetConfig(
+    targetLanguage: OutputTargetPreset,
+    { keepEditing = false }: { keepEditing?: boolean } = {},
+  ) {
+    const normalizedCustomTarget = customTargetDraft.trim();
     if (targetLanguage === 'custom' && !normalizedCustomTarget) {
       setAppBehavior({
         ...appBehavior,
@@ -196,6 +170,8 @@ export function ReplacementPresetPanel() {
           }),
     };
 
+    // 作废尚未返回的读取，避免旧值覆盖刚做的选择。
+    loadTokenRef.current += 1;
     setSaving(true);
     setError(null);
     setAppBehavior(preferences);
@@ -209,19 +185,22 @@ export function ReplacementPresetPanel() {
       const nextBehavior = appBehaviorFromConfig(next);
       setAppBehavior(nextBehavior);
       setCustomTargetDraft(selectedCustomTarget(nextBehavior, kind));
+      if (keepEditing) return;
+      setIsCustomEditing(false);
       try {
         await focusFloatingButton();
       } catch (focusError) {
         console.error('恢复迷你操作条焦点失败:', formatCommandError(focusError));
       }
     } catch (err) {
+      setAppBehavior(appBehavior);
       setError(formatCommandError(err));
     } finally {
       setSaving(false);
     }
   }
 
-  async function handleTargetOptionClick(option: TargetOption) {
+  async function handleTargetOptionClick(option: OutputTargetOption) {
     if (option.value === 'custom') {
       setIsCustomEditing(true);
       if (!customTargetDraft.trim()) {
@@ -238,7 +217,8 @@ export function ReplacementPresetPanel() {
       setIsCustomEditing(false);
     }
 
-    await persistTargetConfig(option.value);
+    // 选“自定”时沿用已保存的目标立即生效，同时保留输入框和焦点以便继续修改。
+    await persistTargetConfig(option.value, { keepEditing: option.value === 'custom' });
   }
 
   return (
@@ -249,7 +229,7 @@ export function ReplacementPresetPanel() {
             {copy.current} <strong>{currentLabel}</strong>
           </span>
           <div className="replacement-language-options" role="group" aria-label={copy.options}>
-            {TARGET_OPTIONS.map((option) => (
+            {OUTPUT_TARGET_OPTIONS.map((option) => (
               <button
                 key={option.value}
                 className="replacement-language-option"
@@ -266,6 +246,7 @@ export function ReplacementPresetPanel() {
         {isCustomEditing ? (
           <label className="replacement-custom-target">
             <input
+              className="ui-input"
               type="text"
               value={customTargetDraft}
               placeholder={copy.placeholder}
@@ -273,13 +254,19 @@ export function ReplacementPresetPanel() {
               onChange={(event) => setCustomTargetDraft(event.target.value)}
               onKeyDown={(event) => {
                 // Let the IME finish selecting a candidate before saving.
-                if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                if (isImeKeyEvent({ isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode })) return;
+                if (event.key === 'Enter') {
                   event.preventDefault();
                   void persistTargetConfig('custom');
+                } else if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setIsCustomEditing(false);
+                  setError(null);
+                  void reloadPreferences();
                 }
               }}
             />
-            <button type="button" disabled={saving} onClick={() => void persistTargetConfig('custom')}>
+            <button type="button" className="btn btn--soft" disabled={saving} onClick={() => void persistTargetConfig('custom')}>
               保存
             </button>
           </label>

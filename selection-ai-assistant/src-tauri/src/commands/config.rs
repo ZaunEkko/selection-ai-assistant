@@ -268,11 +268,18 @@ fn save_provider_locked(
         .find(|item| item.id == storage_provider_id)
     {
         *existing = provider.clone();
+        // 修改非默认服务商时不切换默认；修改默认服务商的 id 时让默认指向新 id。
+        let default_is_valid = candidate.default_provider_id.as_deref().is_some_and(|id| {
+            id != storage_provider_id && candidate.providers.iter().any(|item| item.id == id)
+        });
+        if !default_is_valid {
+            candidate.default_provider_id = Some(provider.id);
+        }
     } else {
         candidate.providers.push(provider.clone());
+        candidate.default_provider_id = Some(provider.id);
     }
 
-    candidate.default_provider_id = Some(provider.id);
     persist_candidate(settings_path, &candidate)?;
 
     *config = candidate.clone();

@@ -4,6 +4,9 @@
   "description": "截图翻译取景层的运行时偏好、取消与执行权限。",
   "windows": ["screenshot-overlay"],
   "permissions": [
+    "allow-window-ready",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-get-runtime-preferences",
     "allow-cancel-screenshot-translate",
     "allow-run-screenshot-translate"

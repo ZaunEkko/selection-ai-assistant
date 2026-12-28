@@ -4,6 +4,7 @@
   "description": "替换与翻译输出目标预设窗口的最小权限。",
   "windows": ["replacement-preset"],
   "permissions": [
+    "allow-window-ready",
     "allow-get-runtime-preferences",
     "allow-save-output-target-preferences",
     "allow-set-replacement-preset-panel-expanded",

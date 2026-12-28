@@ -107,14 +107,14 @@ export function UpdateSettings({ platform }: { platform?: PlatformId }) {
       {platform === 'windows' ? (
         <>
           <p className="field-help">通过 GitHub Releases 检查已签名的稳定版本。安装可能关闭并重启应用；独立 EXE 用户建议手动替换文件。</p>
-          <button type="button" disabled={working} onClick={() => void checkForUpdate()}>
+          <button type="button" className="btn" disabled={working} onClick={() => void checkForUpdate()}>
             检查更新
           </button>
           {candidate && (
-            <div>
+            <div className="update-candidate">
               <p>新版本：v{candidate.version}</p>
               {candidate.body && <p className="update-release-notes">{candidate.body}</p>}
-              <button type="button" disabled={working} onClick={() => void installUpdate()}>
+              <button type="button" className="btn btn--primary" disabled={working} onClick={() => void installUpdate()}>
                 下载并安装
               </button>
             </div>

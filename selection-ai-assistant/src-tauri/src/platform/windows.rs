@@ -216,11 +216,16 @@ fn start(app: tauri::AppHandle) {
                     visible_floating_button = None;
                 }
                 HotkeyAction::CaptureAndOpen => {
-                    if let Err(error) = show_screenshot_overlay_for_point(&app, cursor) {
-                        trace_selection_monitor(format_args!(
-                            "screenshot overlay failed after hotkey: {error:?}"
-                        ));
-                    }
+                    // 首次使用需要创建窗口，放到独立线程以免阻塞鼠标事件处理。
+                    let overlay_app = app.clone();
+                    thread::spawn(move || {
+                        if let Err(error) = show_screenshot_overlay_for_point(&overlay_app, cursor)
+                        {
+                            trace_selection_monitor(format_args!(
+                                "screenshot overlay failed after hotkey: {error:?}"
+                            ));
+                        }
+                    });
                     consume_pending_selection(&mut pending_selection);
                     visible_floating_button = None;
                 }
@@ -310,9 +315,23 @@ fn update_target_controls_pointer_state(
         return;
     }
 
-    let app = app.clone();
+    close_target_controls_after_delay(app.clone());
+}
+
+/// 输出目标面板是否持有键盘焦点，即用户正在里面输入自定义目标。
+fn replacement_preset_has_focus(app: &tauri::AppHandle) -> bool {
+    app.get_webview_window("replacement-preset")
+        .and_then(|window| window.hwnd().ok())
+        .is_some_and(|hwnd| hwnd.0 == unsafe { GetForegroundWindow() })
+}
+
+/// 鼠标离开操作条和目标面板一小段时间后收起面板；正在输入时不收，免得丢掉已输入的内容。
+pub(crate) fn close_target_controls_after_delay(app: tauri::AppHandle) {
     thread::spawn(move || {
         thread::sleep(TARGET_CONTROLS_CLOSE_DELAY);
+        if replacement_preset_has_focus(&app) {
+            return;
+        }
         let Some(position) = cursor_point() else {
             return;
         };

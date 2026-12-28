@@ -1,4 +1,3 @@
-import { listen } from '@tauri-apps/api/event';
 import { FormEvent, useEffect, useState } from 'react';
 import {
   confirmMainWindowClose,
@@ -17,11 +16,39 @@ import {
 } from '../api/tauri';
 import { ProviderForm } from '../components/ProviderForm';
 import { UpdateSettings } from '../components/UpdateSettings';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import { HotkeyInput } from '../components/ui/HotkeyInput';
+import { CloseIcon } from '../components/ui/icons';
+import { Select, type SelectOption } from '../components/ui/Select';
+import { Switch } from '../components/ui/Switch';
+import { useWindowEvents } from '../lib/windowEvents';
 
 type Feedback = {
   kind: 'status' | 'error';
   message: string;
 };
+
+const closeBehaviorOptions: Array<SelectOption<CloseButtonBehavior>> = [
+  { value: 'ask', label: '首次关闭时询问并记住选择' },
+  { value: 'minimizeToTray', label: '最小化到后台' },
+  { value: 'exitApp', label: '直接退出应用' },
+];
+
+/** 正在编辑哪个服务商：默认服务商、指定服务商，或新建。 */
+type ProviderEditing = { mode: 'default' } | { mode: 'existing'; id: string } | { mode: 'new' };
+
+function appBehaviorFrom(config: AppBehaviorConfig): AppBehaviorConfig {
+  return {
+    hotkey: config.hotkey,
+    launchAtStartup: config.launchAtStartup,
+    startMinimizedToTray: config.startMinimizedToTray,
+    closeButtonBehavior: config.closeButtonBehavior,
+    replacementTargetLanguage: config.replacementTargetLanguage,
+    replacementCustomTarget: config.replacementCustomTarget,
+    translationTargetLanguage: config.translationTargetLanguage,
+    translationCustomTarget: config.translationCustomTarget,
+  };
+}
 
 const defaultAppBehavior: AppBehaviorConfig = {
   hotkey: 'Ctrl+Alt+A',
@@ -98,23 +125,29 @@ export function Settings() {
   const [behaviorFeedback, setBehaviorFeedback] = useState<Feedback | null>(null);
   const [closePromptOpen, setClosePromptOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<ProviderEditing>({ mode: 'default' });
+  // 主动切换编辑对象时重新挂载表单，清掉上一个服务商的提示和模型列表。
+  const [formKey, setFormKey] = useState(0);
+  const [pendingDeletion, setPendingDeletion] = useState<{ id: string; name: string } | null>(null);
+  const providers = config?.providers ?? [];
+  const defaultProvider = providers.find((provider) => provider.id === config?.defaultProviderId) ?? providers[0];
   const selectedProvider =
-    config?.providers.find((provider) => provider.id === config.defaultProviderId) ?? config?.providers[0];
+    editing.mode === 'new'
+      ? undefined
+      : editing.mode === 'existing'
+        ? (providers.find((provider) => provider.id === editing.id) ?? defaultProvider)
+        : defaultProvider;
+
+  function startEditing(next: ProviderEditing) {
+    setEditing(next);
+    setFormKey((key) => key + 1);
+  }
 
   useEffect(() => {
     getConfig()
       .then((loadedConfig) => {
         setConfig(loadedConfig);
-        setAppBehavior({
-          hotkey: loadedConfig.hotkey,
-          launchAtStartup: loadedConfig.launchAtStartup,
-          startMinimizedToTray: loadedConfig.startMinimizedToTray,
-          closeButtonBehavior: loadedConfig.closeButtonBehavior,
-          replacementTargetLanguage: loadedConfig.replacementTargetLanguage,
-          replacementCustomTarget: loadedConfig.replacementCustomTarget,
-          translationTargetLanguage: loadedConfig.translationTargetLanguage,
-          translationCustomTarget: loadedConfig.translationCustomTarget,
-        });
+        setAppBehavior(appBehaviorFrom(loadedConfig));
       })
       .catch((err) => setError(formatCommandError(err)));
   }, []);
@@ -125,31 +158,15 @@ export function Settings() {
       .catch((err) => setError(formatCommandError(err)));
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
-
-    listen('main_close_confirmation_requested', () => {
-      setClosePromptOpen(true);
-    })
-      .then((nextUnlisten) => {
-        if (active) {
-          unlisten = nextUnlisten;
-        } else {
-          nextUnlisten();
-        }
-      })
-      .catch((err) => setError(formatCommandError(err)));
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, []);
+  useWindowEvents(
+    { main_close_confirmation_requested: () => setClosePromptOpen(true) },
+    (err) => setError(formatCommandError(err)),
+  );
 
   async function handleSave(provider: ProviderUpdate) {
     const next = await saveProviderConfig(provider);
     setConfig(next);
+    setEditing({ mode: 'existing', id: provider.id.trim() });
   }
 
   async function handleSetDefaultProvider(providerId: string) {
@@ -162,10 +179,11 @@ export function Settings() {
   }
 
   async function handleDeleteProvider(providerId: string) {
-    if (!confirm('确定要删除此服务商配置吗？')) return;
+    setPendingDeletion(null);
     try {
       const next = await deleteProvider(providerId);
       setConfig(next);
+      if (selectedProvider?.id === providerId) startEditing({ mode: 'default' });
     } catch (err) {
       setError(formatCommandError(err));
     }
@@ -174,24 +192,24 @@ export function Settings() {
   async function handleSaveAppBehavior(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBehaviorSaving(true);
-    setBehaviorFeedback({ kind: 'status', message: '正在保存启动、后台与截图快捷键设置…' });
+    setBehaviorFeedback({ kind: 'status', message: '正在保存设置…' });
 
     try {
-      const next = await saveAppBehaviorConfig(appBehavior);
-      setConfig((current) => (current ? { ...current, ...next } : current));
-      setAppBehavior({
-        hotkey: next.hotkey,
-        launchAtStartup: next.launchAtStartup,
-        startMinimizedToTray: next.startMinimizedToTray,
-        closeButtonBehavior: next.closeButtonBehavior,
-        replacementTargetLanguage: next.replacementTargetLanguage,
-        replacementCustomTarget: next.replacementCustomTarget,
-        translationTargetLanguage: next.translationTargetLanguage,
-        translationCustomTarget: next.translationCustomTarget,
+      // 翻译、替换目标由操作条的目标面板维护，设置页打开期间可能已经改过；
+      // 保存前取最新值，避免用旧值覆盖回去。
+      const latest = await getConfig();
+      const next = await saveAppBehaviorConfig({
+        ...appBehavior,
+        replacementTargetLanguage: latest.replacementTargetLanguage,
+        replacementCustomTarget: latest.replacementCustomTarget,
+        translationTargetLanguage: latest.translationTargetLanguage,
+        translationCustomTarget: latest.translationCustomTarget,
       });
-      setBehaviorFeedback({ kind: 'status', message: '已保存启动、后台与截图快捷键设置。' });
+      setConfig((current) => (current ? { ...current, ...next } : current));
+      setAppBehavior(appBehaviorFrom(next));
+      setBehaviorFeedback({ kind: 'status', message: '已保存设置。' });
     } catch (err) {
-      setBehaviorFeedback({ kind: 'error', message: `保存启动、后台与截图快捷键设置失败：${formatCommandError(err)}` });
+      setBehaviorFeedback({ kind: 'error', message: `保存设置失败：${formatCommandError(err)}` });
     } finally {
       setBehaviorSaving(false);
     }
@@ -203,20 +221,14 @@ export function Settings() {
     try {
       const next = await confirmMainWindowClose(behavior);
       setConfig((current) => (current ? { ...current, ...next } : current));
-      setAppBehavior({
-        hotkey: next.hotkey,
-        launchAtStartup: next.launchAtStartup,
-        startMinimizedToTray: next.startMinimizedToTray,
-        closeButtonBehavior: next.closeButtonBehavior,
-        replacementTargetLanguage: next.replacementTargetLanguage,
-        replacementCustomTarget: next.replacementCustomTarget,
-        translationTargetLanguage: next.translationTargetLanguage,
-        translationCustomTarget: next.translationCustomTarget,
-      });
+      setAppBehavior(appBehaviorFrom(next));
     } catch (err) {
       setError(formatCommandError(err));
     }
   }
+
+  // 配置读取完成前不允许编辑，否则保存会用默认值覆盖真实配置。
+  const behaviorDisabled = behaviorSaving || config === null;
 
   return (
     <main className="settings-window">
@@ -226,12 +238,22 @@ export function Settings() {
         <p>配置 OpenAI-compatible、Claude、Gemini 等多服务商协议、模型和本机隐私策略。</p>
       </header>
 
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <div className="settings-banner" role="alert">
+          <span>{error}</span>
+          <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setError(null)}>
+            <CloseIcon />
+          </button>
+        </div>
+      )}
 
       <div className="settings-grid">
         <section className="settings-section settings-section--primary">
-          <h2>模型服务配置</h2>
-          <ProviderForm initialProvider={selectedProvider} onSave={handleSave} />
+          <div className="settings-section-heading">
+            <h2>{selectedProvider ? `编辑服务商：${selectedProvider.name || selectedProvider.id}` : '新建服务商'}</h2>
+            <p>配置协议、接口地址和模型；新建的服务商保存后会成为默认。</p>
+          </div>
+          <ProviderForm key={formKey} providers={providers} initialProvider={selectedProvider} onSave={handleSave} />
 
           <section className="settings-section settings-section--embedded settings-section--behavior">
             <div className="settings-section-heading">
@@ -239,146 +261,180 @@ export function Settings() {
               <p>控制应用驻留方式、截图翻译入口和关闭窗口时的后台行为。</p>
             </div>
             <form className="app-behavior-form" onSubmit={handleSaveAppBehavior} aria-busy={behaviorSaving}>
-              <label>
-                截图翻译快捷键
-                <input
-                  type="text"
+              <div className="field">
+                <label className="field-label" htmlFor="screenshot-hotkey">
+                  截图翻译快捷键
+                </label>
+                <HotkeyInput
+                  id="screenshot-hotkey"
                   value={appBehavior.hotkey}
-                  disabled={behaviorSaving}
-                  placeholder="Ctrl+Alt+A"
-                  onChange={(event) => setAppBehavior({ ...appBehavior, hotkey: event.target.value })}
+                  disabled={behaviorDisabled}
+                  aria-describedby="screenshot-hotkey-help"
+                  onChange={(hotkey) => setAppBehavior({ ...appBehavior, hotkey })}
                 />
-              </label>
-              <p className="field-help">当前支持 Ctrl+Alt+单个字母。按下后拖拽选择截图区域，用于识别并翻译不可选中的文字。</p>
-
-              <div className="checkbox-field">
-                <input
-                  id="launch-at-startup"
-                  type="checkbox"
-                  checked={appBehavior.launchAtStartup}
-                  disabled={behaviorSaving}
-                  onChange={(event) => setAppBehavior({ ...appBehavior, launchAtStartup: event.target.checked })}
-                />
-                <label htmlFor="launch-at-startup">开机自启</label>
+                <p id="screenshot-hotkey-help" className="field-help">
+                  点击后直接按下 Ctrl+Alt+字母。使用时拖拽选择区域，识别并翻译不可选中的文字。
+                </p>
               </div>
-              <p className="field-help">开启后 Windows 登录时自动启动划词助手。</p>
 
-              <div className="checkbox-field">
-                <input
-                  id="start-minimized-to-tray"
-                  type="checkbox"
-                  checked={appBehavior.startMinimizedToTray}
-                  disabled={behaviorSaving}
-                  onChange={(event) =>
-                    setAppBehavior({ ...appBehavior, startMinimizedToTray: event.target.checked })
-                  }
-                />
-                <label htmlFor="start-minimized-to-tray">启动时最小化到后台</label>
-              </div>
-              <p className="field-help">开启后启动应用时不显示设置窗口，只保留托盘后台运行；配合开机自启可实现登录后静默驻留。</p>
+              <Switch
+                id="launch-at-startup"
+                label="开机自启"
+                description="Windows 登录时自动启动划词助手。"
+                checked={appBehavior.launchAtStartup}
+                disabled={behaviorDisabled}
+                onChange={(launchAtStartup) => setAppBehavior({ ...appBehavior, launchAtStartup })}
+              />
+              <Switch
+                id="start-minimized-to-tray"
+                label="启动时最小化到后台"
+                description="启动时不显示设置窗口，只保留托盘图标。"
+                checked={appBehavior.startMinimizedToTray}
+                disabled={behaviorDisabled}
+                onChange={(startMinimizedToTray) => setAppBehavior({ ...appBehavior, startMinimizedToTray })}
+              />
 
-              <label>
-                关闭按钮行为
-                <select
+              <div className="field">
+                <span id="close-behavior-label" className="field-label">
+                  关闭按钮行为
+                </span>
+                <Select
+                  aria-labelledby="close-behavior-label"
                   value={appBehavior.closeButtonBehavior}
-                  disabled={behaviorSaving}
-                  onChange={(event) =>
-                    setAppBehavior({ ...appBehavior, closeButtonBehavior: event.target.value as CloseButtonBehavior })
-                  }
-                >
-                  <option value="ask">首次关闭时询问并记住选择</option>
-                  <option value="minimizeToTray">最小化到后台</option>
-                  <option value="exitApp">直接退出应用</option>
-                </select>
-              </label>
+                  options={closeBehaviorOptions}
+                  disabled={behaviorDisabled}
+                  onChange={(closeButtonBehavior) => setAppBehavior({ ...appBehavior, closeButtonBehavior })}
+                />
+              </div>
 
-              <button type="submit" disabled={behaviorSaving}>
-                {behaviorSaving ? '正在保存设置…' : '保存启动、后台与截图快捷键设置'}
-              </button>
-              {behaviorFeedback?.kind === 'status' && <p role="status">{behaviorFeedback.message}</p>}
-              {behaviorFeedback?.kind === 'error' && <p role="alert">{behaviorFeedback.message}</p>}
+              <div className="form-footer">
+                <button type="submit" className="btn btn--primary" disabled={behaviorDisabled}>
+                  {behaviorSaving ? '正在保存设置…' : '保存设置'}
+                </button>
+                {behaviorFeedback && (
+                  <p className="form-feedback" role={behaviorFeedback.kind === 'error' ? 'alert' : 'status'}>
+                    {behaviorFeedback.message}
+                  </p>
+                )}
+              </div>
             </form>
           </section>
         </section>
 
         <aside className="settings-side-panel" aria-label="当前配置概览">
+          <section className="settings-section">
+            <div className="settings-section-title">
+              <h2>服务商</h2>
+              <button type="button" className="btn btn--small" onClick={() => startEditing({ mode: 'new' })}>
+                新建
+              </button>
+            </div>
+            {providers.length > 0 ? (
+              <ul className="provider-list">
+                {providers.map((provider) => {
+                  const isDefault = provider.id === defaultProvider?.id;
+                  const isEditing = provider.id === selectedProvider?.id;
+                  return (
+                    <li key={provider.id} className={`provider-item${isEditing ? ' provider-item--active' : ''}`}>
+                      <div className="provider-item-info">
+                        <strong>
+                          {provider.name} — {provider.model || '未设置模型'}
+                        </strong>
+                        {isDefault && <span className="badge">默认</span>}
+                      </div>
+                      <div className="provider-item-actions">
+                        <button
+                          type="button"
+                          className="btn btn--small"
+                          disabled={isEditing}
+                          onClick={() => startEditing({ mode: 'existing', id: provider.id })}
+                        >
+                          {isEditing ? '编辑中' : '编辑'}
+                        </button>
+                        {!isDefault && (
+                          <button
+                            type="button"
+                            className="btn btn--small"
+                            onClick={() => void handleSetDefaultProvider(provider.id)}
+                          >
+                            设为默认
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn--small btn--danger-text"
+                          onClick={() => setPendingDeletion({ id: provider.id, name: provider.name || provider.id })}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="field-help">尚未配置服务商。</p>
+            )}
+          </section>
+
           <UpdateSettings platform={platformCapabilities?.platform} />
 
           <section className="settings-section">
             <h2>平台支持</h2>
-            {platformCapabilities ? <PlatformCapabilitySummary capabilities={platformCapabilities} /> : <p>正在读取平台能力…</p>}
-          </section>
-
-          <section className="settings-section">
-            <h2>当前服务商</h2>
-            {config?.providers.length ? (
-              <ul className="provider-list">
-                {config.providers.map((provider) => (
-                  <li key={provider.id} className={provider.id === config.defaultProviderId ? 'provider-item provider-item--active' : 'provider-item'}>
-                    <div className="provider-item-info">
-                      <strong>{provider.name} — {provider.model || '未设置模型'}</strong>
-                    </div>
-                    <div className="provider-item-actions">
-                      {provider.id !== config.defaultProviderId && (
-                        <button type="button" onClick={() => handleSetDefaultProvider(provider.id)}>
-                          设为默认
-                        </button>
-                      )}
-                      <button type="button" className="provider-delete-button" onClick={() => handleDeleteProvider(provider.id)}>
-                        删除
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+            {platformCapabilities ? (
+              <PlatformCapabilitySummary capabilities={platformCapabilities} />
             ) : (
-              <p>尚未配置服务商。</p>
+              <p className="field-help">正在读取平台能力…</p>
             )}
           </section>
 
-          <section className="settings-section">
-            <h2>隐私</h2>
-            {config?.clipboardFallbackEnabled && (
+          {config?.clipboardFallbackEnabled && (
+            <section className="settings-section">
+              <h2>隐私</h2>
               <p className="privacy-warning">
                 剪贴板兜底会短暂模拟复制选中文本。即使应用会恢复原剪贴板，Windows 剪贴板历史或第三方剪贴板管理器仍可能短暂记录该内容。敏感应用默认禁用。
               </p>
-            )}
-          </section>
+            </section>
+          )}
 
-          <section className="settings-section">
-            <h2>禁用应用</h2>
-            <ul>
-              {(config?.disabledApps ?? []).map((app) => (
-                <li key={app}>{app}</li>
-              ))}
-            </ul>
-          </section>
+          {config && config.disabledApps.length > 0 && (
+            <section className="settings-section">
+              <h2>禁用应用</h2>
+              <ul className="chip-list">
+                {config.disabledApps.map((app) => (
+                  <li key={app}>{app}</li>
+                ))}
+              </ul>
+            </section>
+          )}
         </aside>
       </div>
 
       {closePromptOpen && (
-        <div className="close-confirm-backdrop">
-          <section
-            className="close-confirm-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="close-confirm-title"
-          >
-            <h2 id="close-confirm-title">关闭 Selection AI Assistant？</h2>
-            <p>可以最小化到后台继续响应划词，也可以直接退出应用。本次选择会写入设置，之后可在“启动、后台与截图快捷键”中修改。</p>
-            <div className="close-confirm-actions">
-              <button type="button" onClick={() => void handleClosePromptChoice('minimizeToTray')}>
-                最小化到后台并记住
-              </button>
-              <button type="button" onClick={() => void handleClosePromptChoice('exitApp')}>
-                直接关闭并记住
-              </button>
-              <button type="button" onClick={() => setClosePromptOpen(false)}>
-                取消
-              </button>
-            </div>
-          </section>
-        </div>
+        <ConfirmDialog
+          title="关闭 Selection AI Assistant？"
+          description="可以最小化到后台继续响应划词，也可以直接退出应用。本次选择会写入设置，之后可在“启动、后台与截图快捷键”中修改。"
+          actions={[
+            { label: '直接关闭并记住', onSelect: () => void handleClosePromptChoice('exitApp') },
+            {
+              label: '最小化到后台并记住',
+              tone: 'primary',
+              onSelect: () => void handleClosePromptChoice('minimizeToTray'),
+            },
+          ]}
+          onCancel={() => setClosePromptOpen(false)}
+        />
+      )}
+
+      {pendingDeletion && (
+        <ConfirmDialog
+          title={`删除“${pendingDeletion.name}”？`}
+          description="会同时删除它保存的 API 密钥，且无法恢复。"
+          actions={[
+            { label: '删除', tone: 'danger', onSelect: () => void handleDeleteProvider(pendingDeletion.id) },
+          ]}
+          onCancel={() => setPendingDeletion(null)}
+        />
       )}
     </main>
   );

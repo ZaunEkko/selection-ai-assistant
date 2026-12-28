@@ -1,18 +1,25 @@
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use tokio::time::{sleep, timeout, Duration};
+use tokio::time::{sleep, Duration};
 
 use crate::{
-    ai::openai_compatible::{AiClientError, OpenAiCompatibleClient},
+    ai::{
+        openai_compatible::{AiClientError, OpenAiCompatibleClient},
+        request_control::with_idle_timeout,
+    },
     app_state::AppState,
     commands::access::require_webview_label,
     config::{AiProviderConfig, AiProviderKind},
     floating_window::positioning::{ScreenBounds, WindowSize},
     types::{Point, PublicError, Rect},
+    window_manager::{ensure_window, hide_window},
 };
 
 const SCREENSHOT_OVERLAY_LABEL: &str = "screenshot-overlay";
 const TRANSLATE_RESULT_LABEL: &str = "translate-result";
-const SCREENSHOT_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(90);
+/// 截图请求的 id 前缀，关闭译文浮窗时据此取消。
+pub(crate) const SCREENSHOT_REQUEST_PREFIX: &str = "screenshot-";
+/// 多久没有收到新内容就视为超时。
+const SCREENSHOT_TRANSLATE_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const SCREENSHOT_CAPTURE_SETTLE_DELAY: Duration = Duration::from_millis(160);
 const MIN_SCREENSHOT_SELECTION_SIZE: f64 = 8.0;
 const SCREENSHOT_TRANSLATE_RESULT_SIZE: WindowSize = WindowSize {
@@ -43,7 +50,7 @@ pub struct RunScreenshotTranslateResponse {
     pub request_id: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn show_screenshot_overlay(app: AppHandle, position: Point) -> Result<(), PublicError> {
     show_screenshot_overlay_for_point(&app, position)
 }
@@ -52,9 +59,7 @@ pub fn show_screenshot_overlay_for_point(
     app: &AppHandle,
     position: Point,
 ) -> Result<(), PublicError> {
-    let window = app
-        .get_webview_window(SCREENSHOT_OVERLAY_LABEL)
-        .ok_or_else(|| command_error("screenshot_overlay_missing", "截图取景窗口未配置。"))?;
+    let window = ensure_window(app, SCREENSHOT_OVERLAY_LABEL)?;
     let screen = screen_bounds_for_anchor(app, position)?;
 
     window
@@ -75,6 +80,9 @@ pub fn show_screenshot_overlay_for_point(
     window
         .set_focus()
         .map_err(|err| command_error("focus_failed", err))?;
+    window
+        .emit("screenshot_overlay_shown", ())
+        .map_err(|err| command_error("emit_failed", err))?;
     Ok(())
 }
 
@@ -101,10 +109,9 @@ pub async fn run_screenshot_translate(
             "截图区域太小，请拖出更大的识别范围。",
         )
     })?;
-    let request_id = if request.request_id.trim().is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        request.request_id.trim().to_string()
+    let request_id = match request.request_id.trim() {
+        id if id.starts_with(SCREENSHOT_REQUEST_PREFIX) => id.to_string(),
+        _ => format!("{SCREENSHOT_REQUEST_PREFIX}{}", uuid::Uuid::new_v4()),
     };
 
     let target_language = request
@@ -127,26 +134,35 @@ pub async fn run_screenshot_translate(
         .ok_or_else(|| command_error("screenshot_overlay_missing", "截图取景窗口未配置。"))?;
     let screen_rect = physical_screen_rect_from_overlay(&overlay, rect, request.viewport_size)?;
     hide_screenshot_overlay(&app)?;
-    hide_translate_result(&app)?;
+    crate::commands::panel::hide_translate_result_for_app(&app)?;
     sleep(SCREENSHOT_CAPTURE_SETTLE_DELAY).await;
 
     let image_data_url = capture_screen_region_png_data_url(screen_rect)?;
-    show_screenshot_translate_result(&app, screen_rect, "")?;
+    show_screenshot_translate_result(&app, screen_rect, &request_id)?;
 
     let response = RunScreenshotTranslateResponse {
         request_id: request_id.clone(),
     };
     let app_for_stream = app.clone();
+    let cancelled = state.running_requests.register(&request_id);
     tauri::async_runtime::spawn(async move {
-        stream_screenshot_translate(
-            app_for_stream,
+        let stream = stream_screenshot_translate(
+            app_for_stream.clone(),
             provider,
             api_key,
-            request_id,
+            request_id.clone(),
             image_data_url,
             target_language,
-        )
-        .await;
+        );
+        tokio::select! {
+            _ = stream => {
+                app_for_stream
+                    .state::<AppState>()
+                    .running_requests
+                    .finish(&request_id);
+            }
+            _ = cancelled => {}
+        }
     });
 
     Ok(response)
@@ -162,45 +178,41 @@ async fn stream_screenshot_translate(
 ) {
     let system_prompt = "你是一个 Windows 桌面截图翻译助手。只根据用户提供的截图内容进行 OCR、翻译或转换，不联网，不编造来源。";
     let user_prompt = build_screenshot_translate_prompt(target_language.as_deref());
-    let stream_result = timeout(
-        SCREENSHOT_TRANSLATE_TIMEOUT,
-        OpenAiCompatibleClient::new().stream_vision_chat(
+    let client = OpenAiCompatibleClient::new();
+    let stream_result = with_idle_timeout(SCREENSHOT_TRANSLATE_IDLE_TIMEOUT, |activity| {
+        let app = &app;
+        let request_id = &request_id;
+        client.stream_vision_chat(
             &provider,
             &api_key,
             system_prompt,
             &user_prompt,
             image_data_url,
-            |delta| {
+            move |delta| {
+                activity.record();
                 let _ = app.emit(
                     "translate_result_delta",
                     serde_json::json!({
+                        "requestId": request_id,
                         "delta": delta,
                     }),
                 );
             },
-        ),
-    )
+        )
+    })
     .await;
 
-    let error_message = match stream_result {
-        Ok(Ok(())) => None,
-        Ok(Err(err)) => Some(provider_error_message(err)),
-        Err(_) => Some("截图翻译超时，请稍后重试或缩小截图区域。".to_string()),
+    let error = match stream_result {
+        Some(Ok(())) => None,
+        Some(Err(err)) => Some(format!("截图翻译失败：{}", provider_error_message(err))),
+        None => Some("截图翻译超时，请稍后重试或缩小截图区域。".to_string()),
     };
 
-    if let Some(message) = error_message {
-        let _ = app.emit(
-            "translate_result_delta",
-            serde_json::json!({
-                "delta": format!("\n\n截图翻译失败：{message}"),
-            }),
-        );
-    }
-
     let _ = app.emit(
-        "screenshot_translate_done",
+        "translate_result_done",
         serde_json::json!({
             "requestId": request_id,
+            "error": error,
         }),
     );
 }
@@ -253,16 +265,9 @@ pub fn build_screenshot_translate_prompt(target_language: Option<&str>) -> Strin
 fn show_screenshot_translate_result(
     app: &AppHandle,
     screen_rect: Rect,
-    translated_text: &str,
+    request_id: &str,
 ) -> Result<(), PublicError> {
-    let window = app
-        .get_webview_window(TRANSLATE_RESULT_LABEL)
-        .ok_or_else(|| {
-            command_error(
-                "translate_result_missing",
-                "Translate result window is not configured.",
-            )
-        })?;
+    let window = ensure_window(app, TRANSLATE_RESULT_LABEL)?;
     let position = translate_result_position(app, screen_rect, &window)?;
 
     window
@@ -278,8 +283,9 @@ fn show_screenshot_translate_result(
         .emit(
             "translate_result",
             crate::commands::panel::TranslateResultPayload {
+                request_id: Some(request_id.to_string()),
                 original_text: "截图区域".to_string(),
-                translated_text: translated_text.to_string(),
+                translated_text: String::new(),
             },
         )
         .map_err(|err| command_error("emit_failed", err))?;
@@ -337,22 +343,8 @@ fn physical_screen_rect_from_overlay(
     })
 }
 
-fn hide_translate_result(app: &AppHandle) -> Result<(), PublicError> {
-    if let Some(window) = app.get_webview_window(TRANSLATE_RESULT_LABEL) {
-        window
-            .hide()
-            .map_err(|err| command_error("hide_failed", err))?;
-    }
-    Ok(())
-}
-
 fn hide_screenshot_overlay(app: &AppHandle) -> Result<(), PublicError> {
-    if let Some(window) = app.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
-        window
-            .hide()
-            .map_err(|err| command_error("hide_failed", err))?;
-    }
-    Ok(())
+    hide_window(app, SCREENSHOT_OVERLAY_LABEL)
 }
 
 fn default_provider_with_api_key(

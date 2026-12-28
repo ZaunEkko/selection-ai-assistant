@@ -1,6 +1,6 @@
-import { listen } from '@tauri-apps/api/event';
-import { useEffect, useReducer, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
+  cancelAiRequest,
   formatCommandError,
   getLatestPanelContext,
   hideAiPanel,
@@ -15,16 +15,23 @@ import {
 import { ActionBar } from '../components/ActionBar';
 import { actionLabels } from '../components/actionLabels';
 import { MarkdownPreview } from '../components/MarkdownPreview';
+import { CopyButton } from '../components/ui/CopyButton';
+import { CloseIcon } from '../components/ui/icons';
+import { isImeKeyEvent, useEscapeKey } from '../lib/keyboard';
+import { useWindowEvents } from '../lib/windowEvents';
 import { initialPanelState, panelReducer } from '../stores/panelStore';
 
 type StreamDelta = { requestId: string; delta: string };
 type StreamError = { requestId: string; code: string; message: string };
 type StreamDone = { requestId: string };
 
-const AI_STREAM_TIMEOUT_MS = 60_000;
+/** 多久没有收到新内容就视为超时；持续输出的长回答不受影响。 */
+const AI_STREAM_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_IDLE_MESSAGE = '点击“执行当前动作”开始生成。';
 const INTERACTIVE_HEADER_SELECTOR = 'button, input, textarea, select, a, [role="button"]';
 const SELECTED_TEXT_PREVIEW_LIMIT = 140;
 const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
+const FOLLOW_UP_MAX_HEIGHT_PX = 120;
 
 function isLongSelectedText(text: string) {
   return text.length > SELECTED_TEXT_PREVIEW_LIMIT;
@@ -50,11 +57,13 @@ export function AiPanel() {
   const [sourceWindowOpen, setSourceWindowOpen] = useState(false);
   const [question, setQuestion] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [idleMessage, setIdleMessage] = useState(DEFAULT_IDLE_MESSAGE);
   const activeRequestId = useRef<string | null>(null);
   const selectedSelectionIdRef = useRef<string | null>(null);
   const selectedTextRef = useRef('');
   const streamTimeoutId = useRef<number | null>(null);
   const answerRef = useRef<HTMLElement | null>(null);
+  const questionRef = useRef<HTMLTextAreaElement | null>(null);
   const shouldAutoScrollAnswer = useRef(true);
 
   function isSameVisibleSelection(context: PanelContext) {
@@ -65,68 +74,56 @@ export function AiPanel() {
     return context.selection.text.trim() === selectedTextRef.current.trim();
   }
 
-  useEffect(() => {
-    const unlisteners: Array<() => void> = [];
-    let disposed = false;
+  useWindowEvents(
+    {
+      panel_context: (context: PanelContext) => {
+        if (activeRequestId.current !== null) {
+          if (isSameVisibleSelection(context)) return;
+          if (context.autoRun !== true) {
+            syncPanelSelection(context);
+            return;
+          }
+        }
 
-    listen<PanelContext>('panel_context', (event) => {
-      if (activeRequestId.current !== null) {
-        if (event.payload.autoRun === true || isSameVisibleSelection(event.payload)) return;
-        syncPanelSelection(event.payload);
-        return;
-      }
+        const { action, text } = applyPanelContext(context);
+        if (context.autoRun === true) {
+          void runActionForText(action, text);
+        }
+      },
+      source_text_window_hidden: () => setSourceWindowOpen(false),
+      ai_stream_delta: ({ requestId, delta }: StreamDelta) => {
+        if (activeRequestId.current === requestId) startStreamTimeout(requestId);
+        dispatchPanel({ type: 'delta', requestId, delta });
+      },
+      ai_stream_error: (payload: StreamError) => {
+        if (activeRequestId.current !== payload.requestId) return;
+        finishActiveRequest();
+        setError(formatCommandError(payload));
+        dispatchPanel({ type: 'finish', requestId: payload.requestId });
+      },
+      ai_stream_done: ({ requestId }: StreamDone) => {
+        if (activeRequestId.current === requestId) {
+          finishActiveRequest();
+          setIdleMessage('模型没有返回内容，可以重试或换一个动作。');
+        }
+        dispatchPanel({ type: 'finish', requestId });
+      },
+    },
+    (err) => setError(formatCommandError(err)),
+  );
 
-      const { action, text } = applyPanelContext(event.payload);
-      if (event.payload.autoRun === true) {
-        void runActionForText(action, text);
-      }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisteners.push(fn);
-    });
+  useEffect(() => clearStreamTimeout, []);
 
-    listen('source_text_window_hidden', () => {
-      setSourceWindowOpen(false);
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisteners.push(fn);
-    });
+  useEscapeKey(() => void closePanel());
 
-    listen<StreamDelta>('ai_stream_delta', (event) => {
-      dispatchPanel({ type: 'delta', requestId: event.payload.requestId, delta: event.payload.delta });
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisteners.push(fn);
-    });
-
-    listen<StreamError>('ai_stream_error', (event) => {
-      if (activeRequestId.current !== event.payload.requestId) return;
-      activeRequestId.current = null;
-      clearStreamTimeout();
-      setError(formatCommandError(event.payload));
-      dispatchPanel({ type: 'finish', requestId: event.payload.requestId });
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisteners.push(fn);
-    });
-
-    listen<StreamDone>('ai_stream_done', (event) => {
-      if (activeRequestId.current === event.payload.requestId) {
-        activeRequestId.current = null;
-        clearStreamTimeout();
-      }
-      dispatchPanel({ type: 'finish', requestId: event.payload.requestId });
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisteners.push(fn);
-    });
-
-    return () => {
-      disposed = true;
-      clearStreamTimeout();
-      unlisteners.forEach((fn) => fn());
-    };
-  }, []);
+  useLayoutEffect(() => {
+    const textarea = questionRef.current;
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    if (textarea.scrollHeight > 0) {
+      textarea.style.height = `${Math.min(textarea.scrollHeight + 2, FOLLOW_UP_MAX_HEIGHT_PX)}px`;
+    }
+  }, [question]);
 
   useEffect(() => {
     const answer = answerRef.current;
@@ -140,15 +137,34 @@ export function AiPanel() {
     streamTimeoutId.current = null;
   }
 
+  function finishActiveRequest() {
+    activeRequestId.current = null;
+    clearStreamTimeout();
+  }
+
+  /** 停止正在进行的请求，让后端断开与服务商的连接，不再继续消耗额度。 */
+  function cancelActiveRequest() {
+    const requestId = activeRequestId.current;
+    if (requestId === null) return;
+    finishActiveRequest();
+    dispatchPanel({ type: 'finish', requestId });
+    void cancelAiRequest(requestId).catch((err: unknown) =>
+      console.error('取消 AI 请求失败:', formatCommandError(err)),
+    );
+  }
+
+  function stopGenerating() {
+    cancelActiveRequest();
+    setIdleMessage('已停止生成。');
+  }
+
   function startStreamTimeout(requestId: string) {
     clearStreamTimeout();
     streamTimeoutId.current = window.setTimeout(() => {
       if (activeRequestId.current !== requestId) return;
-      activeRequestId.current = null;
-      streamTimeoutId.current = null;
+      cancelActiveRequest();
       setError('AI 请求超时，请稍后重试或检查服务商配置。');
-      dispatchPanel({ type: 'finish', requestId });
-    }, AI_STREAM_TIMEOUT_MS);
+    }, AI_STREAM_IDLE_TIMEOUT_MS);
   }
 
   function syncPanelSelection(context: PanelContext, actionOverride?: UiAction) {
@@ -167,9 +183,9 @@ export function AiPanel() {
 
   function applyPanelContext(context: PanelContext, actionOverride?: UiAction) {
     const result = syncPanelSelection(context, actionOverride);
-    activeRequestId.current = null;
+    cancelActiveRequest();
+    setIdleMessage(DEFAULT_IDLE_MESSAGE);
     shouldAutoScrollAnswer.current = true;
-    clearStreamTimeout();
     dispatchPanel({ type: 'reset' });
     return result;
   }
@@ -193,6 +209,7 @@ export function AiPanel() {
       return;
     }
 
+    cancelActiveRequest();
     setActiveAction(action);
     setError(null);
     shouldAutoScrollAnswer.current = true;
@@ -258,6 +275,9 @@ export function AiPanel() {
   }
 
   async function sendFollowUp() {
+    // 上一条回答还没结束时，把半截内容当成历史发出去没有意义；保留输入等它结束。
+    if (activeRequestId.current !== null) return;
+
     const trimmedQuestion = question.trim();
     const previousAnswer = panel.answer.trim();
 
@@ -295,13 +315,14 @@ export function AiPanel() {
       activeRequestId.current = null;
       clearStreamTimeout();
       setError(formatCommandError(err));
+      setQuestion((current) => current || trimmedQuestion);
       dispatchPanel({ type: 'finish', requestId });
     }
   }
 
   function sendFollowUpOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
     // Enter may be confirming an IME candidate, not submitting the question.
-    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key !== 'Enter' || event.shiftKey || isImeKeyEvent({ isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode })) return;
     event.preventDefault();
     void sendFollowUp();
   }
@@ -344,6 +365,8 @@ export function AiPanel() {
   }
 
   async function closePanel() {
+    // 再次打开面板总会重新执行，关闭后继续生成只是白白消耗额度。
+    cancelActiveRequest();
     try {
       await hideAiPanel();
     } catch (err) {
@@ -352,7 +375,7 @@ export function AiPanel() {
   }
 
   async function dragPanelFromHeader(event: MouseEvent<HTMLElement>) {
-    if ((event.target as Element | null)?.closest(INTERACTIVE_HEADER_SELECTOR)) return;
+    if (event.button !== 0 || (event.target as Element | null)?.closest(INTERACTIVE_HEADER_SELECTOR)) return;
     try {
       await startDragAiPanel();
     } catch (err) {
@@ -374,8 +397,8 @@ export function AiPanel() {
     <section className="ai-panel">
       <header className="panel-header" title="拖拽移动面板" onMouseDown={dragPanelFromHeader}>
         <strong>动作：{actionLabels[activeAction]}</strong>
-        <button type="button" aria-label="关闭面板" onClick={closePanel}>
-          ×
+        <button type="button" className="icon-button icon-button--close" aria-label="关闭面板" title="关闭（Esc）" onClick={closePanel}>
+          <CloseIcon />
         </button>
       </header>
 
@@ -409,6 +432,14 @@ export function AiPanel() {
       <div className="panel-controls">
         <ActionBar activeAction={activeAction} onSelect={selectAction} />
         <div className="panel-control-buttons">
+          {panel.answer && !panel.running && (
+            <CopyButton text={panel.answer} label="复制回答" onError={setError} />
+          )}
+          {panel.running && (
+            <button type="button" className="btn stop-action-button" onClick={stopGenerating}>
+              停止
+            </button>
+          )}
           <button type="button" className="execute-action-button" onClick={executeActiveAction}>
             执行当前动作
           </button>
@@ -418,12 +449,17 @@ export function AiPanel() {
 
       <div className="panel-body">
         <article ref={answerRef} className="ai-answer" aria-live="polite" onScroll={updateAnswerAutoScrollPreference}>
-          {panel.answer ? <MarkdownPreview markdown={panel.answer} /> : panel.running ? '生成中…' : '点击“执行当前动作”开始生成。'}
+          {panel.answer ? <MarkdownPreview markdown={panel.answer} /> : (
+            <p className={`ai-answer-placeholder${panel.running ? ' is-running' : ''}`}>
+              {panel.running ? '生成中…' : idleMessage}
+            </p>
+          )}
         </article>
       </div>
 
       <footer className="panel-footer">
         <textarea
+          ref={questionRef}
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
           onKeyDown={sendFollowUpOnEnter}
@@ -431,7 +467,7 @@ export function AiPanel() {
           rows={1}
           aria-label="追问"
         />
-        <button type="button" onClick={sendFollowUp}>
+        <button type="button" className="btn btn--primary" disabled={panel.running} onClick={sendFollowUp}>
           发送
         </button>
       </footer>
