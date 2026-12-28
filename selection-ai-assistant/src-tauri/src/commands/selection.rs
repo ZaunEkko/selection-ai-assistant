@@ -121,7 +121,7 @@ pub fn get_latest_panel_context(
     Ok(state.latest_selection())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_panel_for_current_selection(
     webview: WebviewWindow,
     app: AppHandle,
@@ -138,15 +138,9 @@ pub fn open_panel_for_current_selection(
 }
 
 #[tauri::command]
-pub fn copy_to_clipboard(
-    webview: WebviewWindow,
-    app: AppHandle,
-    text: String,
-) -> Result<(), PublicError> {
-    require_webview_label(&webview, &["ai-panel"])?;
-    write_text_to_clipboard(&text)?;
-    hide_floating_button(app)?;
-    Ok(())
+pub fn copy_to_clipboard(webview: WebviewWindow, text: String) -> Result<(), PublicError> {
+    require_webview_label(&webview, &["ai-panel", "translate-result"])?;
+    write_text_to_clipboard(&text)
 }
 
 #[tauri::command]

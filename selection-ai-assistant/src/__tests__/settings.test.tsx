@@ -10,6 +10,8 @@ const {
   getConfigMock,
   saveProviderConfigMock,
   saveAppBehaviorConfigMock,
+  deleteProviderMock,
+  setDefaultProviderMock,
   confirmMainWindowCloseMock,
   getPlatformCapabilitiesMock,
   listProviderModelsMock,
@@ -19,11 +21,15 @@ const {
   getConfigMock: vi.fn(),
   saveProviderConfigMock: vi.fn(),
   saveAppBehaviorConfigMock: vi.fn(),
+  deleteProviderMock: vi.fn(),
+  setDefaultProviderMock: vi.fn(),
   confirmMainWindowCloseMock: vi.fn(),
   getPlatformCapabilitiesMock: vi.fn(),
   listProviderModelsMock: vi.fn(),
   testProviderConnectionMock: vi.fn(),
 }));
+
+vi.mock('../lib/windowReady', () => ({ notifyWindowReady: vi.fn() }));
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: (eventName: string, callback: Listener) => {
@@ -44,6 +50,8 @@ vi.mock('../api/tauri', async () => {
     getConfig: getConfigMock,
     saveProviderConfig: saveProviderConfigMock,
     saveAppBehaviorConfig: saveAppBehaviorConfigMock,
+    deleteProvider: deleteProviderMock,
+    setDefaultProvider: setDefaultProviderMock,
     confirmMainWindowClose: confirmMainWindowCloseMock,
     getPlatformCapabilities: getPlatformCapabilitiesMock,
     listProviderModels: listProviderModelsMock,
@@ -101,11 +109,36 @@ function emit<T>(eventName: string, payload: T) {
   }
 }
 
+function chooseOption(selectName: string, optionName: string) {
+  fireEvent.click(screen.getByRole('combobox', { name: selectName }));
+  fireEvent.click(screen.getByRole('option', { name: optionName }));
+}
+
+/** 等配置加载完成；在那之前行为设置是禁用的。 */
+async function renderLoadedSettings() {
+  render(<Settings />);
+  await waitFor(() => expect(screen.getByLabelText('开机自启')).toBeEnabled());
+}
+
+const openAiProvider = {
+  id: 'openai',
+  name: 'My OpenAI',
+  baseUrl: 'https://proxy.example/v1',
+  model: 'custom-model',
+  providerKind: 'openAiCompatible' as const,
+  apiKeyConfigured: true,
+  apiKeyRef: 'credential://openai',
+  customHeadersConfigured: false,
+};
+const twoProviderConfig: SettingsConfigView = { ...config, providers: [...config.providers, openAiProvider] };
+
 describe('Settings', () => {
   beforeEach(() => {
     getConfigMock.mockReset();
     saveProviderConfigMock.mockReset();
     saveAppBehaviorConfigMock.mockReset();
+    deleteProviderMock.mockReset();
+    setDefaultProviderMock.mockReset();
     confirmMainWindowCloseMock.mockReset();
     getPlatformCapabilitiesMock.mockReset();
     listProviderModelsMock.mockReset();
@@ -200,17 +233,16 @@ describe('Settings', () => {
       translationCustomTarget: '',
     };
     saveAppBehaviorConfigMock.mockResolvedValue(nextConfig);
-    render(<Settings />);
-    await screen.findByRole('heading', { name: '设置' });
+    await renderLoadedSettings();
 
     fireEvent.click(screen.getByLabelText('开机自启'));
     fireEvent.click(screen.getByLabelText('启动时最小化到后台'));
-    fireEvent.change(screen.getByLabelText('关闭按钮行为'), { target: { value: 'exitApp' } });
-    fireEvent.change(screen.getByLabelText('截图翻译快捷键'), { target: { value: 'Ctrl+Alt+T' } });
-    fireEvent.click(screen.getByRole('button', { name: '保存启动、后台与截图快捷键设置' }));
+    chooseOption('关闭按钮行为', '直接退出应用');
+    fireEvent.keyDown(screen.getByLabelText('截图翻译快捷键'), { key: 't', code: 'KeyT', ctrlKey: true, altKey: true });
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
 
     expect(screen.getByRole('button', { name: '正在保存设置…' })).toBeDisabled();
-    expect(screen.getByRole('status')).toHaveTextContent('正在保存启动、后台与截图快捷键设置…');
+    expect(screen.getByRole('status')).toHaveTextContent('正在保存设置…');
 
     await waitFor(() => {
       expect(saveAppBehaviorConfigMock).toHaveBeenCalledWith({
@@ -227,8 +259,8 @@ describe('Settings', () => {
     expect(screen.getByLabelText('截图翻译快捷键')).toHaveValue('Ctrl+Alt+T');
     expect(screen.getByLabelText('开机自启')).toBeChecked();
     expect(screen.getByLabelText('启动时最小化到后台')).toBeChecked();
-    expect(screen.getByLabelText('关闭按钮行为')).toHaveValue('exitApp');
-    expect(screen.getByRole('status')).toHaveTextContent('已保存启动、后台与截图快捷键设置。');
+    expect(screen.getByRole('combobox', { name: '关闭按钮行为' })).toHaveTextContent('直接退出应用');
+    expect(screen.getByRole('status')).toHaveTextContent('已保存设置。');
   });
 
   it('prompts on the first main window close request and remembers the selected close behavior', async () => {
@@ -279,12 +311,12 @@ describe('Settings', () => {
     render(<Settings />);
     await screen.findByRole('heading', { name: '设置' });
 
-    fireEvent.change(screen.getByLabelText('厂商预设'), { target: { value: 'anthropic' } });
+    chooseOption('厂商预设', 'Claude');
 
     expect(screen.getByLabelText('服务商 ID')).toHaveValue('anthropic');
     expect(screen.getByLabelText('名称')).toHaveValue('Claude');
     expect(screen.getByLabelText('接口地址')).toHaveValue('https://api.anthropic.com/v1');
-    expect(screen.getByLabelText('协议类型')).toHaveValue('anthropic');
+    expect(screen.getByRole('combobox', { name: '协议类型' })).toHaveTextContent('Claude / Anthropic Messages');
     expect(screen.getByLabelText('模型')).toHaveValue('claude-sonnet-4-6');
   });
 
@@ -292,7 +324,7 @@ describe('Settings', () => {
     render(<Settings />);
     await screen.findByRole('heading', { name: '设置' });
 
-    fireEvent.change(screen.getByLabelText('厂商预设'), { target: { value: 'anthropic' } });
+    chooseOption('厂商预设', 'Claude');
     fireEvent.click(screen.getByRole('button', { name: '加载模型列表' }));
 
     await waitFor(() => {
@@ -328,7 +360,8 @@ describe('Settings', () => {
     render(<Settings />);
     await screen.findByRole('heading', { name: '设置' });
 
-    fireEvent.change(screen.getByLabelText('厂商预设'), { target: { value: 'openai' } });
+    chooseOption('厂商预设', 'OpenAI');
+    expect(screen.getByLabelText('接口地址')).toHaveValue('https://proxy.example/v1');
 
     expect(screen.getByLabelText('API 密钥')).toHaveAttribute('placeholder', '留空以保留已保存密钥');
     expect(screen.getByText(/已配置自定义请求头/)).toBeInTheDocument();
@@ -349,7 +382,8 @@ describe('Settings', () => {
     render(<Settings />);
     await screen.findByRole('heading', { name: '设置' });
 
-    const presetSelect = screen.getByLabelText('厂商预设');
+    fireEvent.click(screen.getByRole('combobox', { name: '厂商预设' }));
+    const presetList = screen.getByRole('listbox', { name: '厂商预设' });
     for (const name of [
       'OpenAI',
       'Claude',
@@ -365,7 +399,7 @@ describe('Settings', () => {
       'AgentPlan',
       'OpenCode',
     ]) {
-      expect(within(presetSelect).getByRole('option', { name })).toBeInTheDocument();
+      expect(within(presetList).getByRole('option', { name })).toBeInTheDocument();
     }
   });
 
@@ -493,5 +527,105 @@ describe('Settings', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('测试连接失败：network timeout');
     expect(screen.getByRole('button', { name: '测试连接' })).not.toBeDisabled();
+  });
+
+  it('keeps output targets changed elsewhere while the settings window was open', async () => {
+    await renderLoadedSettings();
+    getConfigMock.mockResolvedValue({ ...config, translationTargetLanguage: 'korean', replacementTargetLanguage: 'japanese' });
+
+    fireEvent.click(screen.getByLabelText('开机自启'));
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+
+    await waitFor(() =>
+      expect(saveAppBehaviorConfigMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          launchAtStartup: true,
+          translationTargetLanguage: 'korean',
+          replacementTargetLanguage: 'japanese',
+        }),
+      ),
+    );
+  });
+
+  it('loads an already saved provider when its preset is chosen, even if it is not the default', async () => {
+    getConfigMock.mockResolvedValue(twoProviderConfig);
+    saveProviderConfigMock.mockResolvedValue(twoProviderConfig);
+    await renderLoadedSettings();
+
+    chooseOption('厂商预设', 'OpenAI');
+    expect(screen.getByLabelText('接口地址')).toHaveValue('https://proxy.example/v1');
+    fireEvent.click(screen.getByRole('button', { name: '保存服务商' }));
+
+    await waitFor(() =>
+      expect(saveProviderConfigMock).toHaveBeenCalledWith(
+        expect.objectContaining({ originalProviderId: 'openai', id: 'openai' }),
+      ),
+    );
+  });
+
+  it('edits a provider that is not the default', async () => {
+    getConfigMock.mockResolvedValue(twoProviderConfig);
+    await renderLoadedSettings();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+
+    expect(screen.getByLabelText('名称')).toHaveValue('My OpenAI');
+  });
+
+  it('keeps unsaved edits when the default provider changes', async () => {
+    getConfigMock.mockResolvedValue(twoProviderConfig);
+    setDefaultProviderMock.mockResolvedValue({
+      ...twoProviderConfig,
+      providers: twoProviderConfig.providers.map((provider) => ({ ...provider })),
+      defaultProviderId: 'openai',
+    });
+    await renderLoadedSettings();
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    fireEvent.change(screen.getByLabelText('模型'), { target: { value: 'unsaved-model' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '设为默认' }));
+
+    await waitFor(() => expect(setDefaultProviderMock).toHaveBeenCalledWith('openai'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '设为默认' })).toBeInTheDocument());
+    expect(screen.getByLabelText('模型')).toHaveValue('unsaved-model');
+  });
+
+  it('deletes a provider only after in-app confirmation', async () => {
+    getConfigMock.mockResolvedValue(twoProviderConfig);
+    deleteProviderMock.mockResolvedValue(config);
+    await renderLoadedSettings();
+
+    fireEvent.click(screen.getAllByRole('button', { name: '删除' })[1]);
+    const dialog = screen.getByRole('dialog', { name: '删除“My OpenAI”？' });
+    expect(deleteProviderMock).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+    expect(deleteProviderMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getAllByRole('button', { name: '删除' })[1]);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(deleteProviderMock).toHaveBeenCalledWith('openai'));
+  });
+
+  it('starts a new provider with an id that is not taken', async () => {
+    getConfigMock.mockResolvedValue({
+      ...config,
+      providers: [...config.providers, openAiProvider, { ...openAiProvider, id: 'custom' }],
+    });
+    await renderLoadedSettings();
+
+    fireEvent.click(screen.getByRole('button', { name: '新建' }));
+
+    expect(screen.getByLabelText('服务商 ID')).toHaveValue('custom-2');
+    expect(screen.getByLabelText('接口地址')).toHaveValue('');
+  });
+
+  it('rejects hotkeys the backend cannot register', async () => {
+    await renderLoadedSettings();
+    const hotkey = screen.getByLabelText('截图翻译快捷键');
+
+    fireEvent.keyDown(hotkey, { key: 't', code: 'KeyT', ctrlKey: true });
+
+    expect(hotkey).toHaveValue('Ctrl+Alt+A');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
   });
 });

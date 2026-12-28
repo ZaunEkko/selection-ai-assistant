@@ -1,4 +1,3 @@
-import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEffect, useState, type MouseEvent } from 'react';
 import {
@@ -9,6 +8,9 @@ import {
   type PanelContext,
   type SourceTextContext,
 } from '../api/tauri';
+import { CloseIcon } from '../components/ui/icons';
+import { useEscapeKey } from '../lib/keyboard';
+import { useWindowEvents } from '../lib/windowEvents';
 
 const INTERACTIVE_HEADER_SELECTOR = 'button, input, textarea, select, a, [role="button"]';
 
@@ -16,14 +18,21 @@ export function SourceTextWindow() {
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  function applySourceText(nextText: string) {
+    setText(nextText);
+    setError(null);
+  }
+
+  useWindowEvents({
+    source_text_context: (context: SourceTextContext) => applySourceText(context.text),
+    panel_context: (context: PanelContext) => applySourceText(context.selection.text),
+  });
+
+  useEscapeKey(() => void closeWindow());
+
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void | Promise<void>> = [];
-
-    function applySourceText(nextText: string) {
-      setText(nextText);
-      setError(null);
-    }
 
     async function recoverLatestSourceText(replaceExisting: boolean) {
       try {
@@ -39,20 +48,6 @@ export function SourceTextWindow() {
         if (!disposed) setError(formatCommandError(err));
       }
     }
-
-    listen<SourceTextContext>('source_text_context', (event) => {
-      applySourceText(event.payload.text);
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisteners.push(fn);
-    });
-
-    listen<PanelContext>('panel_context', (event) => {
-      applySourceText(event.payload.selection.text);
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisteners.push(fn);
-    });
 
     getCurrentWindow()
       .onFocusChanged((event) => {
@@ -80,7 +75,7 @@ export function SourceTextWindow() {
   }
 
   async function dragWindowFromHeader(event: MouseEvent<HTMLElement>) {
-    if ((event.target as Element | null)?.closest(INTERACTIVE_HEADER_SELECTOR)) return;
+    if (event.button !== 0 || (event.target as Element | null)?.closest(INTERACTIVE_HEADER_SELECTOR)) return;
     try {
       await startDragSourceTextWindow();
     } catch (err) {
@@ -92,8 +87,8 @@ export function SourceTextWindow() {
     <section className="source-text-window">
       <header className="source-text-header" title="拖拽移动原文窗口" onMouseDown={dragWindowFromHeader}>
         <h1>原文</h1>
-        <button type="button" aria-label="关闭原文窗口" onClick={closeWindow}>
-          ×
+        <button type="button" className="icon-button icon-button--close" aria-label="关闭原文窗口" title="关闭（Esc）" onClick={closeWindow}>
+          <CloseIcon />
         </button>
       </header>
       {error && <p role="alert">{error}</p>}

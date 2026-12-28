@@ -1,16 +1,18 @@
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
-use tokio::time::{timeout, Duration};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tokio::time::Duration;
 
 use crate::ai::action_classifier::AiAction;
 use crate::ai::anthropic::AnthropicClient;
 use crate::ai::gemini::GeminiClient;
 use crate::ai::openai_compatible::{AiClientError, ChatMessage, OpenAiCompatibleClient};
+use crate::ai::request_control::with_idle_timeout;
 use crate::app_state::AppState;
 use crate::commands::access::require_webview_label;
 use crate::config::{AiProviderConfig, AiProviderKind, ProviderUpdate};
 use crate::types::PublicError;
 
-const AI_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+/// 多久没有收到新内容就视为超时。
+const AI_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn public_ai_error(code: &str, err: AiClientError) -> PublicError {
     PublicError {
@@ -252,24 +254,24 @@ pub async fn stream_chat_events_for_request<OnDelta, OnError, OnDone>(
 {
     let request_id_for_stream = request_id.clone();
 
-    let stream_result = timeout(
-        AI_STREAM_TIMEOUT,
+    let stream_result = with_idle_timeout(AI_STREAM_IDLE_TIMEOUT, |activity| {
         stream_provider_chat(&provider, &api_key, messages, move |delta| {
+            activity.record();
             on_delta(request_id_for_stream.clone(), delta);
-        }),
-    )
+        })
+    })
     .await;
 
     match stream_result {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
+        Some(Ok(())) => {}
+        Some(Err(err)) => {
             on_error(AiStreamErrorPayload {
                 request_id: request_id.clone(),
                 code: "provider_stream_failed".to_string(),
                 message: err.to_string(),
             });
         }
-        Err(_) => {
+        None => {
             on_error(AiStreamErrorPayload {
                 request_id: request_id.clone(),
                 code: "provider_stream_timeout".to_string(),
@@ -312,6 +314,68 @@ fn default_provider_with_api_key(
     Ok((provider, api_key))
 }
 
+/// 在后台执行流式请求并把内容广播给前端；可通过 `cancel_ai_request` 提前结束。
+fn spawn_chat_stream(
+    app: AppHandle,
+    provider: AiProviderConfig,
+    api_key: String,
+    request_id: String,
+    messages: Vec<ChatMessage>,
+) {
+    let cancelled = app
+        .state::<AppState>()
+        .running_requests
+        .register(&request_id);
+
+    tauri::async_runtime::spawn(async move {
+        let stream = stream_chat_events_for_request(
+            provider,
+            api_key,
+            request_id.clone(),
+            messages,
+            |request_id, delta| {
+                let _ = app.emit(
+                    "ai_stream_delta",
+                    serde_json::json!({
+                        "requestId": request_id,
+                        "delta": delta,
+                    }),
+                );
+            },
+            |payload| {
+                let _ = app.emit("ai_stream_error", payload);
+            },
+            |request_id| {
+                let _ = app.emit(
+                    "ai_stream_done",
+                    serde_json::json!({
+                        "requestId": request_id,
+                    }),
+                );
+            },
+        );
+
+        // 取消时丢弃 stream 即断开与服务商的连接；发起取消的窗口已自行收尾，不再发事件。
+        tokio::select! {
+            _ = stream => {
+                app.state::<AppState>().running_requests.finish(&request_id);
+            }
+            _ = cancelled => {}
+        }
+    });
+}
+
+#[tauri::command]
+pub fn cancel_ai_request(
+    webview: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), PublicError> {
+    require_webview_label(&webview, &["ai-panel", "floating-button"])?;
+    state.running_requests.cancel(request_id.trim());
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn run_ai_action(
     webview: WebviewWindow,
@@ -348,35 +412,7 @@ pub async fn run_ai_action(
         request_id: request_id.clone(),
     };
 
-    tauri::async_runtime::spawn(async move {
-        stream_chat_events_for_request(
-            provider,
-            api_key,
-            request_id,
-            messages,
-            |request_id, delta| {
-                let _ = app.emit(
-                    "ai_stream_delta",
-                    serde_json::json!({
-                        "requestId": request_id,
-                        "delta": delta,
-                    }),
-                );
-            },
-            |payload| {
-                let _ = app.emit("ai_stream_error", payload);
-            },
-            |request_id| {
-                let _ = app.emit(
-                    "ai_stream_done",
-                    serde_json::json!({
-                        "requestId": request_id,
-                    }),
-                );
-            },
-        )
-        .await;
-    });
+    spawn_chat_stream(app, provider, api_key, request_id, messages);
 
     Ok(response)
 }
@@ -425,35 +461,7 @@ pub async fn run_ai_follow_up(
         request_id: request_id.clone(),
     };
 
-    tauri::async_runtime::spawn(async move {
-        stream_chat_events_for_request(
-            provider,
-            api_key,
-            request_id,
-            messages,
-            |request_id, delta| {
-                let _ = app.emit(
-                    "ai_stream_delta",
-                    serde_json::json!({
-                        "requestId": request_id,
-                        "delta": delta,
-                    }),
-                );
-            },
-            |payload| {
-                let _ = app.emit("ai_stream_error", payload);
-            },
-            |request_id| {
-                let _ = app.emit(
-                    "ai_stream_done",
-                    serde_json::json!({
-                        "requestId": request_id,
-                    }),
-                );
-            },
-        )
-        .await;
-    });
+    spawn_chat_stream(app, provider, api_key, request_id, messages);
 
     Ok(response)
 }

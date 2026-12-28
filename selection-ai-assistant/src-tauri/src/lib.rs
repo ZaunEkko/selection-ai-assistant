@@ -9,6 +9,7 @@ pub mod platform;
 pub mod security;
 pub mod selection;
 pub mod types;
+pub mod window_manager;
 
 use app_state::AppState;
 use tauri::Manager;
@@ -16,7 +17,14 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 必须最先注册：再次启动时唤起已有实例的设置窗口，而不是多跑一份进程和鼠标钩子。
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !app_lifecycle::is_autostart_launch(args) {
+                app_lifecycle::show_main_window(app);
+            }
+        }))
         .manage(AppState::load_or_default())
+        .manage(window_manager::WindowRegistry::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -55,19 +63,31 @@ pub fn run() {
             commands::selection::replace_selected_text,
             commands::ai::run_ai_action,
             commands::ai::run_ai_follow_up,
+            commands::ai::cancel_ai_request,
             commands::ai::list_provider_models,
             commands::ai::test_provider_connection,
+            window_manager::window_ready,
         ])
         .setup(|app| {
             if let Some(state) = app.try_state::<AppState>() {
                 commands::config::refresh_launch_at_startup_registration(app.handle(), &state);
             }
             app_lifecycle::setup_background_lifecycle(app)?;
-            app_lifecycle::apply_startup_visibility(app)?;
+            app_lifecycle::apply_startup_visibility(app);
+            window_manager::start_idle_sweeper(app.handle().clone());
             input_monitor::start_background_monitor(app.handle().clone());
             Ok(())
         })
         .on_window_event(app_lifecycle::handle_window_event)
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // 所有窗口都关闭不代表退出：应用常驻托盘，只有显式 exit 才带退出码。
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
 }

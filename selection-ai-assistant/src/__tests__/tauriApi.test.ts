@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelAiRequest,
   formatCommandError,
   getConfig,
   getRuntimePreferences,
@@ -44,6 +45,14 @@ describe('Tauri API wrappers', () => {
 
     expect(invokeMock).toHaveBeenCalledTimes(1);
     expect(invokeMock).toHaveBeenCalledWith('open_panel_for_current_selection');
+  });
+
+  it('cancels a running AI request by id', async () => {
+    invokeMock.mockResolvedValue(undefined);
+
+    await cancelAiRequest('request-1');
+
+    expect(invokeMock).toHaveBeenCalledWith('cancel_ai_request', { requestId: 'request-1' });
   });
 
   it('gets the latest panel context for missed panel events', async () => {

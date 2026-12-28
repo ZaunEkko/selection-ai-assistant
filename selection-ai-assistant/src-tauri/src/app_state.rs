@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Mutex};
 
 use crate::{
+    ai::request_control::RunningRequests,
     commands::selection::PanelContext,
     config::AppConfig,
     types::{Point, Rect},
@@ -21,6 +22,7 @@ pub struct AppState {
     latest_selection_visual: Mutex<Option<SelectionVisualState>>,
     latest_floating_button_window_position: Mutex<Option<Point>>,
     latest_source_text: Mutex<Option<String>>,
+    pub running_requests: RunningRequests,
 }
 
 impl AppState {
@@ -34,6 +36,7 @@ impl AppState {
             latest_floating_button_window_position: Mutex::new(None),
 
             latest_source_text: Mutex::new(None),
+            running_requests: RunningRequests::default(),
         }
     }
 
@@ -47,6 +50,7 @@ impl AppState {
             latest_floating_button_window_position: Mutex::new(None),
 
             latest_source_text: Mutex::new(None),
+            running_requests: RunningRequests::default(),
         }
     }
 

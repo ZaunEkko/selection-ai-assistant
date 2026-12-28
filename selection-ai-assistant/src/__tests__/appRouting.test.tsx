@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { emit as emitTauriEvent } from '@tauri-apps/api/event';
 import App from '../App';
 
 let currentLabel = 'main';
@@ -10,6 +11,7 @@ const {
   focusListeners,
   openPanelFromFloatingButtonMock,
   runAiActionMock,
+  cancelAiRequestMock,
   saveAppBehaviorConfigMock,
   saveOutputTargetPreferencesMock,
   showReplacementPresetPanelMock,
@@ -33,6 +35,7 @@ const {
   focusListeners: [] as Listener<boolean>[],
   openPanelFromFloatingButtonMock: vi.fn(),
   runAiActionMock: vi.fn(),
+  cancelAiRequestMock: vi.fn(),
   saveAppBehaviorConfigMock: vi.fn(),
   saveOutputTargetPreferencesMock: vi.fn(),
   showReplacementPresetPanelMock: vi.fn(),
@@ -52,6 +55,8 @@ const {
   currentWindowStartDraggingMock: vi.fn(),
   currentWindowStartResizeDraggingMock: vi.fn(),
 }));
+
+vi.mock('../lib/windowReady', () => ({ notifyWindowReady: vi.fn() }));
 
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
@@ -147,6 +152,8 @@ vi.mock('../api/tauri', () => ({
   startDragTranslateResultWindow: currentWindowStartDraggingMock,
   startResizeTranslateResultWindow: currentWindowStartResizeDraggingMock,
   runAiAction: runAiActionMock,
+  cancelAiRequest: cancelAiRequestMock,
+  copyToClipboard: vi.fn(() => Promise.resolve()),
   runAiFollowUp: vi.fn(),
   getLatestPanelContext: getLatestPanelContextMock,
   getLatestSourceTextContext: getLatestSourceTextContextMock,
@@ -180,6 +187,9 @@ describe('App routing by Tauri window label', () => {
     listeners.clear();
     focusListeners.splice(0);
     runAiActionMock.mockReset();
+    cancelAiRequestMock.mockReset();
+    cancelAiRequestMock.mockResolvedValue(undefined);
+    vi.mocked(emitTauriEvent).mockClear();
     saveAppBehaviorConfigMock.mockReset();
     saveOutputTargetPreferencesMock.mockReset();
     showTranslateResultMock.mockReset();
@@ -370,10 +380,16 @@ describe('App routing by Tauri window label', () => {
           'hello world',
           '',
           [],
+          expect.stringMatching(/^translate-/),
         ),
       );
       expect(hideReplacementPresetPanelMock).toHaveBeenCalled();
-      await waitFor(() => expect(showTranslateResultMock).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(emitTauriEvent).toHaveBeenCalledWith(
+          'translate_result_done',
+          expect.objectContaining({ translatedText: '你好世界' }),
+        ),
+      );
 
       showReplacementPresetPanelMock.mockClear();
       vi.useFakeTimers();
@@ -525,9 +541,22 @@ describe('App routing by Tauri window label', () => {
     fireEvent.click(screen.getByRole('button', { name: '翻译文本' }));
 
     await waitFor(() =>
-      expect(showTranslateResultMock).toHaveBeenNthCalledWith(1, { x: 320, y: 240 }, 'hello world', '', []),
+      expect(showTranslateResultMock).toHaveBeenCalledWith(
+        { x: 320, y: 240 },
+        'hello world',
+        '',
+        [],
+        expect.stringMatching(/^translate-/),
+      ),
     );
-    await waitFor(() => expect(showTranslateResultMock).toHaveBeenLastCalledWith({ x: 320, y: 240 }, 'hello world', '你好世界', []));
+    await waitFor(() =>
+      expect(emitTauriEvent).toHaveBeenCalledWith('translate_result_done', {
+        requestId: expect.stringMatching(/^translate-/),
+        translatedText: '你好世界',
+      }),
+    );
+    // 完成时只更新内容，不重新弹出或移动用户可能已经拖走的浮窗。
+    expect(showTranslateResultMock).toHaveBeenCalledTimes(1);
     expect(hideReplacementPresetPanelMock).toHaveBeenCalledTimes(1);
     expect(runAiActionMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -556,9 +585,77 @@ describe('App routing by Tauri window label', () => {
     fireEvent.click(screen.getByRole('button', { name: '翻译文本' }));
 
     await waitFor(() =>
-      expect(showTranslateResultMock).toHaveBeenCalledWith({ x: 320, y: 240 }, 'hello world', '', []),
+      expect(showTranslateResultMock).toHaveBeenCalledWith(
+        { x: 320, y: 240 },
+        'hello world',
+        '',
+        [],
+        expect.stringMatching(/^translate-/),
+      ),
     );
     expect(screen.getByRole('button', { name: '翻译文本' })).toHaveTextContent('翻译中…');
+  });
+
+  it('cancels the running translation when the result window is closed', async () => {
+    currentLabel = 'floating-button';
+    getLatestPanelContextMock.mockResolvedValue({
+      selection: { text: 'hello world', sourceApp: 'manual', windowTitle: 'Manual hotkey', fallbackPoint: { x: 1, y: 2 } },
+      action: 'translateExplain',
+    });
+    runAiActionMock.mockResolvedValue({ requestId: 'pending-request' });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '翻译文本' }));
+    await waitFor(() => expect(runAiActionMock).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      emit('translate_result_hidden', null);
+    });
+
+    await waitFor(() => expect(cancelAiRequestMock).toHaveBeenCalledWith(expect.stringMatching(/^translate-/)));
+    await waitFor(() => expect(screen.getByRole('button', { name: '翻译文本' })).toHaveTextContent(/^翻译$/));
+    expect(emitTauriEvent).not.toHaveBeenCalledWith('translate_result_done', expect.anything());
+  });
+
+  it('tells the user inside the toolbar when the selection is gone', async () => {
+    currentLabel = 'floating-button';
+    getLatestPanelContextMock.mockResolvedValue(null);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '翻译文本' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('选区已失效，请重新选择');
+  });
+
+  it('ignores streamed content that belongs to another translation', async () => {
+    currentLabel = 'translate-result';
+    render(<App />);
+    await waitFor(() => expect(listeners.has('translate_result_done')).toBe(true));
+
+    await act(async () => {
+      emit('translate_result', { requestId: 'translate-2', originalText: 'b', translatedText: '' });
+      emit('translate_result_delta', { requestId: 'screenshot-1', delta: '旧内容' });
+      emit('translate_result_delta', { requestId: 'translate-2', delta: '新内容' });
+      emit('translate_result_done', { requestId: 'screenshot-1', error: '旧错误' });
+    });
+
+    expect(screen.getByLabelText('译文内容')).toHaveTextContent(/^新内容$/);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('reports an empty translation instead of loading forever', async () => {
+    currentLabel = 'translate-result';
+    render(<App />);
+    await waitFor(() => expect(listeners.has('translate_result_done')).toBe(true));
+
+    await act(async () => {
+      emit('translate_result', { requestId: 'screenshot-1', originalText: '', translatedText: '' });
+    });
+    expect(screen.getByText('正在翻译…')).toBeInTheDocument();
+    await act(async () => {
+      emit('translate_result_done', { requestId: 'screenshot-1', error: null });
+    });
+
+    expect(screen.getByText('没有返回译文，请重试。')).toBeInTheDocument();
   });
 
   it('passes selection geometry to translate result placement', async () => {
@@ -584,6 +681,7 @@ describe('App routing by Tauri window label', () => {
         'hello world',
         '',
         [{ x: 100, y: 80, width: 160, height: 22 }],
+        expect.stringMatching(/^translate-/),
       ),
     );
   });
@@ -612,6 +710,7 @@ describe('App routing by Tauri window label', () => {
         'hello world',
         '',
         [],
+        expect.stringMatching(/^translate-/),
       ),
     );
   });
@@ -908,7 +1007,8 @@ describe('App routing by Tauri window label', () => {
       left: '192px',
       top: '110px',
     });
-    fireEvent.change(screen.getByLabelText('截图翻译目标'), { target: { value: 'morseCode' } });
+    fireEvent.click(screen.getByRole('combobox', { name: '截图翻译目标' }));
+    fireEvent.click(screen.getByRole('option', { name: '摩斯' }));
     fireEvent.click(screen.getByRole('button', { name: '确认本次截图翻译' }));
 
     await waitFor(() =>

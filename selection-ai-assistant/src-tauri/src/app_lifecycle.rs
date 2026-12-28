@@ -7,6 +7,7 @@ use tauri::{
 use crate::{
     app_state::AppState,
     config::{AppConfig, CloseButtonBehavior},
+    window_manager::{ensure_window, hide_window, WindowRegistry},
 };
 
 const MAIN_WINDOW_LABEL: &str = "main";
@@ -54,16 +55,29 @@ pub fn should_hide_to_background_on_close(label: &str) -> bool {
         == CloseRequestAction::MinimizeToTray
 }
 
-pub fn show_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        window.unminimize()?;
-        window.show()?;
-        window.set_focus()?;
-    }
-    Ok(())
+/// 显示设置窗口，必要时先创建。
+///
+/// 托盘、单实例等回调都在主线程上，而在主线程回调里创建 WebView 会死锁，
+/// 所以统一放到独立线程执行。
+pub fn show_main_window(app: &tauri::AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let result = ensure_window(&app, MAIN_WINDOW_LABEL)
+            .map_err(|err| err.message)
+            .and_then(|window| {
+                window
+                    .unminimize()
+                    .and_then(|()| window.show())
+                    .and_then(|()| window.set_focus())
+                    .map_err(|err| err.to_string())
+            });
+        if let Err(err) = result {
+            eprintln!("[window] failed to show settings window: {err}");
+        }
+    });
 }
 
-pub fn apply_startup_visibility(app: &tauri::App) -> tauri::Result<()> {
+pub fn apply_startup_visibility(app: &tauri::App) {
     let should_show = app
         .try_state::<AppState>()
         .and_then(|state| {
@@ -76,12 +90,8 @@ pub fn apply_startup_visibility(app: &tauri::App) -> tauri::Result<()> {
         .unwrap_or(true);
 
     if should_show {
-        show_main_window(app.handle())?;
-    } else if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        window.hide()?;
+        show_main_window(app.handle());
     }
-
-    Ok(())
 }
 
 pub fn apply_main_close_choice(
@@ -96,6 +106,7 @@ pub fn apply_main_close_choice(
         }
         CloseButtonBehavior::MinimizeToTray => {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                app.state::<WindowRegistry>().touch(MAIN_WINDOW_LABEL);
                 window.hide()?;
             }
         }
@@ -118,7 +129,7 @@ pub fn setup_background_lifecycle(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             TRAY_SHOW_SETTINGS_ID => {
-                let _ = show_main_window(app);
+                show_main_window(app);
             }
             TRAY_QUIT_ID => app.exit(0),
             _ => {}
@@ -130,7 +141,7 @@ pub fn setup_background_lifecycle(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let _ = show_main_window(tray.app_handle());
+                show_main_window(tray.app_handle());
             }
         });
 
@@ -143,8 +154,24 @@ pub fn setup_background_lifecycle(app: &tauri::App) -> tauri::Result<()> {
 }
 
 pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
-    let WindowEvent::CloseRequested { api, .. } = event else {
-        return;
+    let api = match event {
+        WindowEvent::CloseRequested { api, .. } => api,
+        WindowEvent::Destroyed => {
+            window
+                .app_handle()
+                .state::<WindowRegistry>()
+                .forget(window.label());
+            return;
+        }
+        #[cfg(windows)]
+        WindowEvent::Focused(false) if window.label() == "replacement-preset" => {
+            // 编辑自定义目标时面板不会因鼠标移开而收起，改为在失去焦点后收起。
+            crate::platform::windows::close_target_controls_after_delay(
+                window.app_handle().clone(),
+            );
+            return;
+        }
+        _ => return,
     };
 
     match configured_close_request_action(window) {
@@ -155,7 +182,7 @@ pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
         }
         CloseRequestAction::MinimizeToTray => {
             api.prevent_close();
-            let _ = window.hide();
+            let _ = hide_window(window.app_handle(), window.label());
         }
         CloseRequestAction::ExitApp => {
             api.prevent_close();

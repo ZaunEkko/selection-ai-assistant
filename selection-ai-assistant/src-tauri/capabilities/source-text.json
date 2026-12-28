@@ -4,6 +4,7 @@
   "description": "原文窗口的上下文读取、关闭、事件与拖动权限。",
   "windows": ["source-text"],
   "permissions": [
+    "allow-window-ready",
     "allow-get-latest-source-text-context",
     "allow-hide-source-text-window",
     "core:event:allow-listen",
